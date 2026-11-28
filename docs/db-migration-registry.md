@@ -17,6 +17,7 @@ Shipped migrations `0001`–`0014` are immutable. Never edit their SQL.
 | 0024_agent_hidden | shipped | `hidden_at` on `mcpflow_agent`. DOWN refuses while any agent is hidden. |
 | 0025_portal_login | shipped | Portal Google login, sessions, and TOTP tables. `workspaces.disabled_at` is added only when that table already exists. |
 | 0026_file_sink_template | shipped (issue #90) | `mcpflow_file_template` stores the ref, path, mount id, and optional env key name for compose file mounts. Grants stay on `mcpflow_secret_sink` / `mcpflow_secret_grant`. DOWN refuses while rows exist. |
+| 0027_audit_latency | shipped (issue #96) | Latency indexes on `mcpflow_call_audit` and nullable `gateway_latency_ms`, `backend_latency_ms`, and `outcome` columns + indexes on `audit_events` (when present). |
 
 ## Connection pragmas
 

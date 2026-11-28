@@ -394,7 +394,7 @@ export const ADMIN_META_TOOLS: Tool[] = [
   {
     name: "mf_admin_query_audit",
     description:
-      "Query the append-only per-call audit log (agent, decision, outcome, latency). Newest first; pass next_cursor to page. Admin only.",
+      "Query the append-only per-call audit log (agent, decision, outcome, latency). Supports latency filters and sorting. Admin only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -408,8 +408,14 @@ export const ADMIN_META_TOOLS: Tool[] = [
         event_type: { type: "string", enum: ["decision", "completion", "lifecycle", "result_read", "result_purge"] },
         policy_decision: { type: "string", enum: ["allow", "deny", "require_approval"] },
         final_outcome: { type: "string" },
+        result_status: { type: "string", enum: ["ok", "error", "timeout", "not_dispatched"] },
         call_id: { type: "string" },
         pending_call_id: { type: "string" },
+        min_latency_ms: { type: "number", description: "Minimum gateway latency in ms" },
+        max_latency_ms: { type: "number", description: "Maximum gateway latency in ms" },
+        min_backend_latency_ms: { type: "number", description: "Minimum backend latency in ms" },
+        max_backend_latency_ms: { type: "number", description: "Maximum backend latency in ms" },
+        sort: { type: "string", enum: ["audit_id_desc", "latency_desc", "backend_latency_desc"] },
         limit: { type: "number", description: "1-500, default 100" },
         cursor: { type: "number" },
       },
@@ -432,8 +438,13 @@ export const ADMIN_META_TOOLS: Tool[] = [
         event_type: { type: "string", enum: ["decision", "completion", "lifecycle", "result_read", "result_purge"] },
         policy_decision: { type: "string", enum: ["allow", "deny", "require_approval"] },
         final_outcome: { type: "string" },
+        result_status: { type: "string", enum: ["ok", "error", "timeout", "not_dispatched"] },
         call_id: { type: "string" },
         pending_call_id: { type: "string" },
+        min_latency_ms: { type: "number" },
+        max_latency_ms: { type: "number" },
+        min_backend_latency_ms: { type: "number" },
+        max_backend_latency_ms: { type: "number" },
         format: { type: "string", enum: ["csv", "json"] },
         max_rows: { type: "number" },
       },
@@ -442,12 +453,19 @@ export const ADMIN_META_TOOLS: Tool[] = [
   },
   {
     name: "mf_admin_list_audit",
-    description: "Recent audit events (redacted detail). Requires admin key.",
+    description: "Recent audit events with gateway and backend latency. Supports filtering and sorting. Requires admin key.",
     inputSchema: {
       type: "object",
       properties: {
         limit: { type: "number" },
         before: { type: "string" },
+        backend_slug: { type: "string" },
+        outcome: { type: "string", enum: ["ok", "error", "timeout", "denied"] },
+        min_latency_ms: { type: "number", description: "Minimum gateway latency in ms" },
+        max_latency_ms: { type: "number", description: "Maximum gateway latency in ms" },
+        min_backend_latency_ms: { type: "number", description: "Minimum backend latency in ms" },
+        max_backend_latency_ms: { type: "number", description: "Maximum backend latency in ms" },
+        sort: { type: "string", enum: ["ts_desc", "latency_desc", "backend_latency_desc"] },
       },
       additionalProperties: false,
     },
@@ -1210,6 +1228,7 @@ export async function handleAdminTool(
         const out = queryCallAudit(store.db, wsId, callAuditFilterFrom(args), {
           limit: args.limit == null ? undefined : Number(args.limit),
           cursor: args.cursor == null ? undefined : Number(args.cursor),
+          sort: typeof args.sort === "string" ? args.sort : undefined,
         });
         return textResult({ rows: out.rows, next_cursor: out.nextCursor });
       }
@@ -1233,10 +1252,22 @@ export async function handleAdminTool(
       }
 
       case "mf_admin_list_audit": {
-        const limit = Number(args.limit ?? 40);
-        const before =
-          typeof args.before === "string" ? args.before : undefined;
-        const events = store.listAudit(wsId, { limit, before });
+        const num = (v: unknown) => {
+          if (v == null || v === "") return undefined;
+          const n = Number(v);
+          return Number.isFinite(n) ? n : undefined;
+        };
+        const events = store.listAudit(wsId, {
+          limit: num(args.limit) ?? 40,
+          before: typeof args.before === "string" ? args.before : undefined,
+          backendSlug: typeof args.backend_slug === "string" && args.backend_slug ? args.backend_slug : undefined,
+          outcome: typeof args.outcome === "string" && args.outcome ? args.outcome : undefined,
+          minLatencyMs: num(args.min_latency_ms),
+          maxLatencyMs: num(args.max_latency_ms),
+          minBackendLatencyMs: num(args.min_backend_latency_ms),
+          maxBackendLatencyMs: num(args.max_backend_latency_ms),
+          sort: typeof args.sort === "string" ? args.sort : undefined,
+        });
         return textResult({ events });
       }
 

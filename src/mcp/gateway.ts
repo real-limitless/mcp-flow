@@ -17,7 +17,7 @@ import { toPublicBackend } from "../db/store.js";
 import type { EdgeHub } from "../edge/hub.js";
 import type { EdgeRouter } from "../edge/router.js";
 import { CONTROL_PLANE_MODES, supportedPlacementModes } from "../placement.js";
-import type { AuthContext, Project } from "../types.js";
+import type { AuditOutcome, AuthContext, Project } from "../types.js";
 import {
   clampToolSearchLimit,
   clampToolSearchOffset,
@@ -58,7 +58,10 @@ import {
   parseNamespacedTool,
   UpstreamPool,
   type NamespacedTool,
+  type ToolListTiming,
+  type UpstreamCallResult,
 } from "./upstream.js";
+import type { EnforceMeasurement } from "../policy/enforcer.js";
 
 const META_TOOLS: Tool[] = [
   {
@@ -310,6 +313,15 @@ export function createGatewayServer(deps: GatewayDeps): Server {
 
   const edgeEnabled = Boolean(edgeHub);
 
+  interface AgentPolicyCallOutcome {
+    result: CallToolResult;
+    backendSlug: string | null;
+    placement: string | null;
+    deviceId: string | null;
+    backendLatencyMs: number | null;
+    outcome: AuditOutcome;
+  }
+
   /**
    * T2.2: per-agent policy enforcement before any byte reaches a backend or edge device.
    * Matches on the routing-resolved (backend slug, backend tool), never on the caller's spelling.
@@ -319,31 +331,71 @@ export function createGatewayServer(deps: GatewayDeps): Server {
     qualified: string,
     callArgs: Record<string, unknown>,
     project: Project | null,
+    startedAtMs: number,
     hold: { asyncApproval?: boolean; idempotencyKey?: string | null; onProgress?: (p: { pendingCallId: string; elapsedMs: number; expiresAt: string }) => void } = {},
-  ): Promise<CallToolResult> => {
+  ): Promise<AgentPolicyCallOutcome> => {
     const who = {
       workspaceId: ctx.workspaceId, agentId: ctx.agentId!, agentName: ctx.agentName ?? "",
       keyId: ctx.keyId!, keyPrefix: ctx.keyPrefix ?? null, projectId: project?.slug,
     };
+    const elapsedSinceStart = () => Math.max(0, Date.now() - startedAtMs);
     // PM: per-agent rate limit first, so no refusal path can be used to flood the audit log either
     const limited = store.policy.rateLimit(who, qualified, callArgs);
-    if (limited) return limited;
-    if (!project) return store.policy.refuseBeforePolicy(who, "no_active_project", qualified, callArgs);
+    if (limited) {
+      return {
+        result: limited,
+        backendSlug: null,
+        placement: null,
+        deviceId: null,
+        backendLatencyMs: null,
+        outcome: "denied",
+      };
+    }
+    if (!project) {
+      return {
+        result: store.policy.refuseBeforePolicy(who, "no_active_project", qualified, callArgs, {
+          latencyMs: elapsedSinceStart(),
+        }),
+        backendSlug: null,
+        placement: null,
+        deviceId: null,
+        backendLatencyMs: null,
+        outcome: "error",
+      };
+    }
     // QA T2.5 F1: resolve the caller's string EXACTLY against the live catalog. No trimming, case
     // folding or Unicode normalization: anything not byte-identical to a listed tool is refused.
     const parsed = parseNamespacedTool(qualified, upstream.backendSlugs(ctx.workspaceId));
     const backend = parsed ? store.getBackend(ctx.workspaceId, parsed.slug) : null;
     if (!parsed || !backend || backend.slug !== parsed.slug) {
-      return store.policy.refuseBeforePolicy(who, "unknown_backend", qualified, callArgs);
+      return {
+        result: store.policy.refuseBeforePolicy(who, "unknown_backend", qualified, callArgs, {
+          latencyMs: elapsedSinceStart(),
+        }),
+        backendSlug: null,
+        placement: null,
+        deviceId: null,
+        backendLatencyMs: null,
+        outcome: "error",
+      };
     }
     // V53-F4: resolve against the target backend only, so a stuck backend elsewhere in the
     // workspace never delays this call; a stuck target gets a typed backend_unavailable refusal.
+    const preInfo = upstream.resolveCallContext(ctx.workspaceId, qualified);
+    const listStart = Date.now();
     let catalog: NamespacedTool[];
     try {
       catalog = await upstream.listBackendTools(ctx.workspaceId, backend);
     } catch (err) {
+      const listElapsed = Math.max(0, Date.now() - listStart);
       if (err instanceof BackendUnavailableError) {
-        const res = store.policy.refuseBeforePolicy({ ...who, backendSlug: backend.slug }, "backend_unavailable", qualified, callArgs);
+        const res = store.policy.refuseBeforePolicy(
+          { ...who, backendSlug: backend.slug },
+          "backend_unavailable",
+          qualified,
+          callArgs,
+          { latencyMs: elapsedSinceStart(), backendLatencyMs: listElapsed },
+        );
         const first = res.content[0] as { type: string; text: string };
         try {
           const payload = JSON.parse(first.text) as Record<string, unknown>;
@@ -355,20 +407,41 @@ export function createGatewayServer(deps: GatewayDeps): Server {
         } catch {
           /* keep the refusal as written */
         }
-        return res;
+        return {
+          result: res,
+          backendSlug: backend.slug,
+          placement: preInfo.placement,
+          deviceId: preInfo.deviceId,
+          backendLatencyMs: listElapsed,
+          outcome: err.cause === "init_timeout" || err.cause === "starting" ? "timeout" : "error",
+        };
       }
       catalog = [];
     }
     const entry = catalog.find((t) => t.name === qualified);
     const canonical = entry ? parseNamespacedTool(entry.name, upstream.backendSlugs(ctx.workspaceId)) : null;
     if (!entry || !canonical || canonical.slug !== backend.slug || namespaceTool(canonical.slug, canonical.tool) !== qualified) {
-      return store.policy.refuseBeforePolicy({ ...who, backendSlug: backend.slug }, "unknown_tool", qualified, callArgs);
+      return {
+        result: store.policy.refuseBeforePolicy(
+          { ...who, backendSlug: backend.slug },
+          "unknown_tool",
+          qualified,
+          callArgs,
+          { latencyMs: elapsedSinceStart() },
+        ),
+        backendSlug: backend.slug,
+        placement: preInfo.placement,
+        deviceId: preInfo.deviceId,
+        backendLatencyMs: null,
+        outcome: "error",
+      };
     }
     // from here on only the catalog's own name is used for policy and dispatch
     const routed = entry.name;
     const info = upstream.resolveCallContext(ctx.workspaceId, routed);
     parsed.tool = canonical.tool;
-    return store.policy.enforce({
+    let measured: EnforceMeasurement | null = null;
+    const result = await store.policy.enforce({
       ctx: {
         workspaceId: ctx.workspaceId,
         agentId: ctx.agentId!,
@@ -389,8 +462,23 @@ export function createGatewayServer(deps: GatewayDeps): Server {
       asyncApproval: hold.asyncApproval,
       idempotencyKey: hold.idempotencyKey,
       onProgress: hold.onProgress,
+      startedAtMs,
+      onMeasured: (m) => {
+        measured = m;
+      },
       dispatch: (frozen) => upstream.callTool(ctx.workspaceId, routed, frozen),
     });
+    const finalOutcome: AuditOutcome =
+      (measured as EnforceMeasurement | null)?.outcome ??
+      (result.isError ? "error" : "ok");
+    return {
+      result,
+      backendSlug: backend.slug,
+      placement: info.placement,
+      deviceId: info.deviceId,
+      backendLatencyMs: (measured as EnforceMeasurement | null)?.backendLatencyMs ?? null,
+      outcome: finalOutcome,
+    };
   };
 
   /** QA T2.5 F2: every refused upstream-call attempt by an agent also lands in mcpflow_call_audit. */
@@ -409,12 +497,15 @@ export function createGatewayServer(deps: GatewayDeps): Server {
   const activeProject = (): Project | null =>
     resolveActiveProject(store, ctx);
 
-  const catalogInScope = async (
+  const catalogInScopeWithTiming = async (
     project: Project | null,
-  ): Promise<NamespacedTool[]> => {
+  ): Promise<{ tools: NamespacedTool[]; timing: ToolListTiming }> => {
     // QA v5.5 note A: only the project's backends are listed (and waited on); toolAllowedByProject
     // below would drop the others anyway
-    const all = await upstream.listNamespacedTools(ctx.workspaceId, project ? new Set(project.backendSlugs) : undefined);
+    const { tools: all, timing } = await upstream.listNamespacedToolsWithTiming(
+      ctx.workspaceId,
+      project ? new Set(project.backendSlugs) : undefined,
+    );
     const wsSlugs = upstream.backendSlugs(ctx.workspaceId);
     const inScope = all.filter(
       (t) =>
@@ -423,15 +514,26 @@ export function createGatewayServer(deps: GatewayDeps): Server {
     );
     // PM-approved: agents don't see tools policy would deny for every possible args.
     // Display only; enforcement still runs on every call.
-    if (!ctx.agentId || !project) return inScope;
-    return store.policy.hideAlwaysDenied(inScope, {
-      workspaceId: ctx.workspaceId, agentId: ctx.agentId, projectId: project.slug,
-    });
+    if (!ctx.agentId || !project) return { tools: inScope, timing };
+    return {
+      tools: store.policy.hideAlwaysDenied(inScope, {
+        workspaceId: ctx.workspaceId, agentId: ctx.agentId, projectId: project.slug,
+      }),
+      timing,
+    };
+  };
+
+  const catalogInScope = async (
+    project: Project | null,
+  ): Promise<NamespacedTool[]> => {
+    const { tools } = await catalogInScopeWithTiming(project);
+    return tools;
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const started = Date.now();
     const project = activeProject();
-    const upstreamTools = await catalogInScope(project);
+    const { tools: upstreamTools, timing } = await catalogInScopeWithTiming(project);
     const listedUpstream = dynamic
       ? (() => {
           const working = workingSetFor(ctx);
@@ -463,15 +565,28 @@ export function createGatewayServer(deps: GatewayDeps): Server {
       .toolListHealth(ctx.workspaceId)
       .filter((row) => row.status === "degraded")
       .map((row) => row.slug);
+    const gatewayLatencyMs = Math.max(0, Date.now() - started);
+    const listOutcome: AuditOutcome = timing.timedOut
+      ? "timeout"
+      : degraded.length > 0
+        ? "error"
+        : "ok";
     store.writeAudit({
       workspaceId: ctx.workspaceId,
       keyId: ctx.keyId,
       action: "tools/list",
+      gatewayLatencyMs,
+      backendLatencyMs: timing.backendLatencyMs,
+      outcome: listOutcome,
       detail: {
         count: tools.length,
         project: project?.slug ?? null,
         dynamicTools: dynamic,
         degraded,
+        gatewayLatencyMs,
+        ...(timing.backendLatencyMs !== null ? { backendLatencyMs: timing.backendLatencyMs } : {}),
+        outcome: listOutcome,
+        backends: timing.backends,
       },
       ip,
     });
@@ -541,6 +656,8 @@ export function createGatewayServer(deps: GatewayDeps): Server {
         deviceId?: string | null;
         denied?: boolean;
         reason?: string;
+        backendLatencyMs?: number | null;
+        outcome?: AuditOutcome;
       },
       kind: AuditKind = "collapsed",
     ) => {
@@ -556,6 +673,20 @@ export function createGatewayServer(deps: GatewayDeps): Server {
                 /^mf_call_tool$/i.test(name) ? args.name : name,
                 catalog!,
               );
+      const gatewayLatencyMs = Math.max(0, Date.now() - started);
+      const backendLatencyMs =
+        typeof extra?.backendLatencyMs === "number" && Number.isFinite(extra.backendLatencyMs)
+          ? Math.max(0, Math.round(extra.backendLatencyMs))
+          : null;
+      const outcome: AuditOutcome =
+        extra?.outcome ??
+        (extra?.denied
+          ? "denied"
+          : result.isError
+            ? /timed? ?out|timeout|device_timeout/i.test(JSON.stringify(result.content ?? ""))
+              ? "timeout"
+              : "error"
+            : "ok");
       store.writeAudit({
         workspaceId: ctx.workspaceId,
         keyId: ctx.keyId,
@@ -564,20 +695,26 @@ export function createGatewayServer(deps: GatewayDeps): Server {
         backendSlug: extra?.backendSlug ?? null,
         placement: extra?.placement ?? null,
         deviceId: extra?.deviceId ?? null,
+        gatewayLatencyMs,
+        backendLatencyMs,
+        outcome,
         detail: toolCallAuditDetail({
           meta: extra?.meta,
           denied: extra?.denied,
           reason: extra?.reason,
           arguments: recordedArgs,
           result,
-          durationMs: Date.now() - started,
+          durationMs: gatewayLatencyMs,
+          gatewayLatencyMs,
+          backendLatencyMs,
+          outcome,
         }),
         ip,
       });
     };
 
     const finishUpstream = async (
-      outcome: CallToolResult & { sent: boolean },
+      outcome: UpstreamCallResult,
       extra?: {
         meta?: boolean;
         backendSlug?: string | null;
@@ -585,13 +722,33 @@ export function createGatewayServer(deps: GatewayDeps): Server {
         deviceId?: string | null;
       },
     ): Promise<CallToolResult> => {
+      const backendLatencyMs = outcome.backendLatencyMs ?? null;
       if (!outcome.sent) {
         const result = textResult("tool not found", true);
-        await auditCall(result, extra);
+        await auditCall(result, {
+          ...extra,
+          backendLatencyMs,
+          outcome: outcome.timedOut ? "timeout" : "error",
+        });
         return result;
       }
-      const { sent: _sent, ...result } = outcome;
-      await auditCall(result, extra, "upstream");
+      const { sent: _sent, backendLatencyMs: _bl, timedOut, ...result } = outcome;
+      const callOutcome: AuditOutcome = timedOut
+        ? "timeout"
+        : result.isError
+          ? /timed? ?out|timeout|device_timeout/i.test(JSON.stringify(result.content ?? ""))
+            ? "timeout"
+            : "error"
+          : "ok";
+      await auditCall(
+        result,
+        {
+          ...extra,
+          backendLatencyMs,
+          outcome: callOutcome,
+        },
+        "upstream",
+      );
       return result;
     };
 
@@ -1163,26 +1320,55 @@ export function createGatewayServer(deps: GatewayDeps): Server {
         return result;
       }
       if (ctx.agentId) {
-        const result = await agentPolicyCall(innerName, innerArgs, project, holdOpts(wantsAsync || args.async_approval === true, args.idempotency_key ?? meta["mcp-flow/idempotency_key"]));
-        auditCall(result, { meta: true });
-        return result;
+        const pol = await agentPolicyCall(
+          innerName,
+          innerArgs,
+          project,
+          started,
+          holdOpts(wantsAsync || args.async_approval === true, args.idempotency_key ?? meta["mcp-flow/idempotency_key"]),
+        );
+        await auditCall(pol.result, {
+          meta: true,
+          backendSlug: pol.backendSlug,
+          placement: pol.placement,
+          deviceId: pol.deviceId,
+          backendLatencyMs: pol.backendLatencyMs,
+          outcome: pol.outcome,
+          denied: pol.outcome === "denied",
+        });
+        return pol.result;
       }
+      const parsedInner = parseNamespacedTool(innerName, upstream.backendSlugs(ctx.workspaceId));
+      const innerCtxInfo = upstream.resolveCallContext(ctx.workspaceId, innerName);
+      const checkInnerStart = Date.now();
       try {
         if (!(await upstream.toolIsCallable(ctx.workspaceId, innerName))) {
           const result = textResult("tool not found", true);
-          await auditCall(result, { meta: true });
+          await auditCall(result, {
+            meta: true,
+            backendSlug: innerCtxInfo.backendSlug ?? parsedInner?.slug ?? null,
+            placement: innerCtxInfo.placement,
+            deviceId: innerCtxInfo.deviceId,
+          });
           return result;
         }
       } catch (err) {
         if (err instanceof BackendUnavailableError) {
           const result = textResult(err.message, true);
-          await auditCall(result, { meta: true });
+          await auditCall(result, {
+            meta: true,
+            backendSlug: innerCtxInfo.backendSlug ?? parsedInner?.slug ?? null,
+            placement: innerCtxInfo.placement,
+            deviceId: innerCtxInfo.deviceId,
+            backendLatencyMs: Math.max(0, Date.now() - checkInnerStart),
+            outcome: err.cause === "init_timeout" || err.cause === "starting" ? "timeout" : "error",
+          });
           return result;
         }
         throw err;
       }
-      const parsed = parseNamespacedTool(innerName, upstream.backendSlugs(ctx.workspaceId));
-      const ctxInfo = upstream.resolveCallContext(ctx.workspaceId, innerName);
+      const parsed = parsedInner;
+      const ctxInfo = innerCtxInfo;
       const innerCtx: AuthzEvalContext = {
         tool: innerName,
         keyId: ctx.keyId,
@@ -1502,27 +1688,47 @@ export function createGatewayServer(deps: GatewayDeps): Server {
     }
 
     if (ctx.agentId) {
-      const result = await agentPolicyCall(name, args, project, holdOpts(wantsAsync, meta["mcp-flow/idempotency_key"]));
-      auditCall(result);
-      return result;
+      const pol = await agentPolicyCall(name, args, project, started, holdOpts(wantsAsync, meta["mcp-flow/idempotency_key"]));
+      await auditCall(pol.result, {
+        backendSlug: pol.backendSlug,
+        placement: pol.placement,
+        deviceId: pol.deviceId,
+        backendLatencyMs: pol.backendLatencyMs,
+        outcome: pol.outcome,
+        denied: pol.outcome === "denied",
+      });
+      return pol.result;
     }
 
+    const parsedDirect = parseNamespacedTool(name, upstream.backendSlugs(ctx.workspaceId));
+    const directCtxInfo = upstream.resolveCallContext(ctx.workspaceId, name);
+    const checkDirectStart = Date.now();
     try {
       if (!(await upstream.toolIsCallable(ctx.workspaceId, name))) {
         const result = textResult("tool not found", true);
-        await auditCall(result);
+        await auditCall(result, {
+          backendSlug: directCtxInfo.backendSlug ?? parsedDirect?.slug ?? null,
+          placement: directCtxInfo.placement,
+          deviceId: directCtxInfo.deviceId,
+        });
         return result;
       }
     } catch (err) {
       if (err instanceof BackendUnavailableError) {
         const result = textResult(err.message, true);
-        await auditCall(result);
+        await auditCall(result, {
+          backendSlug: directCtxInfo.backendSlug ?? parsedDirect?.slug ?? null,
+          placement: directCtxInfo.placement,
+          deviceId: directCtxInfo.deviceId,
+          backendLatencyMs: Math.max(0, Date.now() - checkDirectStart),
+          outcome: err.cause === "init_timeout" || err.cause === "starting" ? "timeout" : "error",
+        });
         return result;
       }
       throw err;
     }
-    const parsed = parseNamespacedTool(name, upstream.backendSlugs(ctx.workspaceId));
-    const ctxInfo = upstream.resolveCallContext(ctx.workspaceId, name);
+    const parsed = parsedDirect;
+    const ctxInfo = directCtxInfo;
     const gate = await runAuthzGate({
       store,
       workspaceId: ctx.workspaceId,

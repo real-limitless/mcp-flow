@@ -1265,13 +1265,37 @@ const auditCmd = program
   .description("List recent audit events")
   .option("--limit <n>", "max events", "50")
   .option("--before <iso>", "cursor: events strictly before this ISO timestamp")
+  .option("--backend <slug>", "filter by backend slug")
+  .option("--outcome <outcome>", "filter by outcome (ok | error | timeout | denied)")
+  .option("--min-latency-ms <n>", "filter by minimum gateway total latency in ms")
+  .option("--min-backend-latency-ms <n>", "filter by minimum backend latency in ms")
+  .option("--sort <order>", "sort order (ts_desc | latency_desc | backend_latency_desc)")
   .option("--db <path>", "sqlite path")
-  .action((opts: { limit?: string; before?: string; db?: string }) => {
+  .action((opts: {
+    limit?: string;
+    before?: string;
+    backend?: string;
+    outcome?: string;
+    minLatencyMs?: string;
+    minBackendLatencyMs?: string;
+    sort?: string;
+    db?: string;
+  }) => {
     const { store, workspaceId } = openStore(opts.db);
     try {
+      const parseNum = (v?: string) => {
+        if (v == null || v === "") return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : undefined;
+      };
       const events = store.listAudit(workspaceId, {
-        limit: Number(opts.limit ?? "50"),
+        limit: parseNum(opts.limit) ?? 50,
         before: opts.before,
+        backendSlug: opts.backend,
+        outcome: opts.outcome,
+        minLatencyMs: parseNum(opts.minLatencyMs),
+        minBackendLatencyMs: parseNum(opts.minBackendLatencyMs),
+        sort: opts.sort,
       });
       console.log(JSON.stringify({ events }, null, 2));
     } finally {

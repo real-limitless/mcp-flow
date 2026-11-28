@@ -547,6 +547,21 @@ export type AuditAction =
   | "connection.update"
   | "connection.delete";
 
+export type AuditOutcome = "ok" | "error" | "timeout" | "denied";
+export type AuditSort = "ts_desc" | "latency_desc" | "backend_latency_desc";
+
+export interface AuditListOptions {
+  limit?: number;
+  before?: string;
+  backendSlug?: string;
+  outcome?: AuditOutcome | string;
+  minLatencyMs?: number;
+  maxLatencyMs?: number;
+  minBackendLatencyMs?: number;
+  maxBackendLatencyMs?: number;
+  sort?: AuditSort | string;
+}
+
 export interface AuditEvent {
   id: string;
   ts: string;
@@ -562,6 +577,12 @@ export interface AuditEvent {
   tool: string | null;
   placement: string | null;
   deviceId: string | null;
+  /** Total gateway latency in ms (client receipt to response); null for legacy/non-request events. */
+  gatewayLatencyMs: number | null;
+  /** Backend MCP server latency in ms (request sent to response/error/timeout); null when no backend call ran. */
+  backendLatencyMs: number | null;
+  /** Request outcome (`ok`, `error`, `timeout`, `denied`), or null for legacy/admin events. */
+  outcome: AuditOutcome | null;
   detail: Record<string, unknown> | null;
   ip: string | null;
 }
