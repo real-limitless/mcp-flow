@@ -154,6 +154,11 @@ export function outcomeSummary(
   };
 }
 
+export interface EnforceMeasurement {
+  backendLatencyMs: number | null;
+  outcome: "ok" | "error" | "timeout" | "denied";
+}
+
 type EnforceInput = {
   ctx: CallContext;
   args: Record<string, unknown>;
@@ -166,6 +171,10 @@ type EnforceInput = {
   onProgress?: (p: { pendingCallId: string; elapsedMs: number; expiresAt: string }) => void;
   /** Client-chosen key: a re-send with the same key never runs again (R-1) */
   idempotencyKey?: string | null;
+  /** Optional gateway request start timestamp (ms) so latency_ms includes pre-policy work. */
+  startedAtMs?: number;
+  /** Optional callback invoked with measured backend latency and final outcome. */
+  onMeasured?: (m: EnforceMeasurement) => void;
 };
 type CoreOut = { callId: string; tracked: boolean; earlyReturn: boolean; duplicateKey?: boolean };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -229,7 +238,7 @@ const DEFAULT_MESSAGES: Record<DenyReason, string> = {
 export class PolicyEnforcer {
   private readonly waiters = new Map<string, (r: Resolution) => void>();
   /** Dispatched calls not yet completed (QA V51-F1 shutdown drain). */
-  private readonly inflight = new Map<string, { ctx: CallContext; started: number; pendingCallId: string | null; decision: Decision; promise: Promise<CallToolResult> }>();
+  private readonly inflight = new Map<string, { ctx: CallContext; started: number; dispatchedAt: number; pendingCallId: string | null; decision: Decision; promise: Promise<CallToolResult> }>();
   private draining = false;
   /** Timer teardown per open hold, so close() can stop polling a DB that is about to close. */
   private readonly waitTimers = new Map<string, () => void>();
@@ -299,9 +308,12 @@ export class PolicyEnforcer {
   markInflightUnknown(): Record<string, number> {
     const n: Record<string, number> = {};
     for (const [callId, e] of [...this.inflight.entries()]) {
+      const now = this.clock();
       this.completion(callId, e.ctx, {
         final_outcome: "error", result_status: "error", error_code: "shutdown_unknown",
-        latency_ms: this.clock() - e.started, rule_id: e.decision.rule?.ruleId ?? null,
+        latency_ms: Math.max(0, Math.round(now - e.started)),
+        backend_latency_ms: Math.max(0, Math.round(now - e.dispatchedAt)),
+        rule_id: e.decision.rule?.ruleId ?? null,
         rule_version: e.decision.rule?.version ?? null, pending_call_id: e.pendingCallId,
       });
       this.inflight.delete(callId);
@@ -339,11 +351,13 @@ export class PolicyEnforcer {
         slot(e.ctx.workspaceId).drained++;
         continue;
       }
+      const now = this.clock();
       this.completion(callId, e.ctx, {
         final_outcome: "error",
         result_status: "error",
         error_code: "shutdown_unknown",
-        latency_ms: this.clock() - e.started,
+        latency_ms: Math.max(0, Math.round(now - e.started)),
+        backend_latency_ms: Math.max(0, Math.round(now - e.dispatchedAt)),
         rule_id: e.decision.rule?.ruleId ?? null,
         rule_version: e.decision.rule?.version ?? null,
         pending_call_id: e.pendingCallId,
@@ -387,6 +401,7 @@ export class PolicyEnforcer {
     reason: "unknown_tool" | "unknown_backend" | "no_active_project" | "gateway_shutting_down" | "rate_limited" | "backend_unavailable",
     requested: string,
     args: Record<string, unknown>,
+    timing?: { latencyMs?: number; backendLatencyMs?: number | null },
   ): CallToolResult {
     const callId = newId("call");
     const prepared = prepareCallPayload(this.deps.keys, "request", args ?? {}, requested);
@@ -406,6 +421,14 @@ export class PolicyEnforcer {
       args_hash: argsHash(this.deps.keys.argsHmac, args ?? {}),
       ...prepared.fields,
     };
+    const latencyMs =
+      typeof timing?.latencyMs === "number" && Number.isFinite(timing.latencyMs)
+        ? Math.max(0, Math.round(timing.latencyMs))
+        : 0;
+    const backendLatencyMs =
+      typeof timing?.backendLatencyMs === "number" && Number.isFinite(timing.backendLatencyMs)
+        ? Math.max(0, Math.round(timing.backendLatencyMs))
+        : null;
     try {
       this.tx(() => {
         this.writeAudit({ event_type: "decision", ...cols, policy_decision: "deny", error_code: reason });
@@ -417,7 +440,8 @@ export class PolicyEnforcer {
         this.writeAudit({
           // a rate-limited call is a deny (final_outcome denied); the others are gateway errors (Q6)
           event_type: "completion", ...cols, final_outcome: reason === "rate_limited" ? "denied" : "error", result_status: "not_dispatched",
-          error_code: reason, latency_ms: 0,
+          error_code: reason, latency_ms: latencyMs,
+          ...(backendLatencyMs !== null ? { backend_latency_ms: backendLatencyMs } : {}),
         });
       });
     } catch {
@@ -506,7 +530,7 @@ export class PolicyEnforcer {
     const { ctx, args } = input;
     const db = this.deps.db;
     const callId = out.callId;
-    const started = this.clock();
+    const started = input.startedAtMs ?? this.clock();
     const redacted = sanitizeForAudit(args ?? {});
     const hash = argsHash(this.deps.keys.argsHmac, args);
     const preparedReq = prepareCallPayload(this.deps.keys, "request", args ?? {}, ctx.qualifiedTool);
@@ -639,17 +663,25 @@ export class PolicyEnforcer {
       return policyDeniedResult({ reason: "audit_unavailable", tool: ctx.qualifiedTool });
     }
 
-    const notDispatched = (finalOutcome: string, extra: Record<string, unknown> = {}) =>
-      this.completion(callId, ctx, {
+    const notDispatched = (finalOutcome: string, extra: Record<string, unknown> = {}) => {
+      const outcome: EnforceMeasurement["outcome"] =
+        finalOutcome === "denied" || finalOutcome === "approval_denied"
+          ? "denied"
+          : finalOutcome === "approval_expired"
+            ? "timeout"
+            : "error";
+      input.onMeasured?.({ backendLatencyMs: null, outcome });
+      return this.completion(callId, ctx, {
         final_outcome: finalOutcome,
         result_status: "not_dispatched",
-        latency_ms: this.clock() - started,
+        latency_ms: Math.max(0, Math.round(this.clock() - started)),
         rule_id: decision.rule?.ruleId ?? null,
         rule_version: decision.rule?.version ?? null,
         pending_call_id: pendingId,
         grant_id: grantId,
         ...extra,
       });
+    };
 
     // 3) deny
     if (decision.decision === "deny" || busy || noApprover) {
@@ -667,7 +699,10 @@ export class PolicyEnforcer {
 
     // 4) allow (or require_approval satisfied by a live grant)
     if (decision.decision === "allow" || grantId) {
-      return this.dispatchAndComplete(callId, ctx, decision, input.dispatch, args, started, { grantId });
+      return this.dispatchAndComplete(callId, ctx, decision, input.dispatch, args, started, {
+        grantId,
+        onMeasured: input.onMeasured,
+      });
     }
 
     // 5) hold
@@ -715,6 +750,7 @@ export class PolicyEnforcer {
           pendingCallId: pc,
           approver: row.decided_by,
           approverNote: row.note,
+          onMeasured: input.onMeasured,
         });
         this.purge(pc);
         return res;
@@ -1370,11 +1406,18 @@ export class PolicyEnforcer {
     dispatch: (a: Record<string, unknown>) => Promise<CallToolResult>,
     args: Record<string, unknown>,
     started: number,
-    extra: { grantId?: string | null; pendingCallId?: string; approver?: string | null; approverNote?: string | null },
+    extra: {
+      grantId?: string | null;
+      pendingCallId?: string;
+      approver?: string | null;
+      approverNote?: string | null;
+      onMeasured?: (m: EnforceMeasurement) => void;
+    },
   ): Promise<CallToolResult> {
     // QA V51-F1: track dispatched calls so shutdown can drain them (or record them as unknown)
-    const p = this.dispatchAndCompleteInner(callId, ctx, decision, dispatch, args, started, extra);
-    this.inflight.set(callId, { ctx, started, pendingCallId: extra.pendingCallId ?? null, decision, promise: p });
+    const dispatchedAt = this.clock();
+    const p = this.dispatchAndCompleteInner(callId, ctx, decision, dispatch, args, started, dispatchedAt, extra);
+    this.inflight.set(callId, { ctx, started, dispatchedAt, pendingCallId: extra.pendingCallId ?? null, decision, promise: p });
     void p.finally(() => this.inflight.delete(callId)).catch(() => {});
     return p;
   }
@@ -1386,33 +1429,79 @@ export class PolicyEnforcer {
     dispatch: (a: Record<string, unknown>) => Promise<CallToolResult>,
     args: Record<string, unknown>,
     started: number,
-    extra: { grantId?: string | null; pendingCallId?: string; approver?: string | null; approverNote?: string | null },
+    dispatchedAt: number,
+    extra: {
+      grantId?: string | null;
+      pendingCallId?: string;
+      approver?: string | null;
+      approverNote?: string | null;
+      onMeasured?: (m: EnforceMeasurement) => void;
+    },
   ): Promise<CallToolResult> {
-    const t0 = this.clock();
+    const t0 = dispatchedAt;
     let result: CallToolResult;
     let finalOutcome = "executed";
     let resultStatus = "ok";
     let errorCode: string | null = null;
+    let measuredBackendMs: number | undefined;
     try {
-      result = await dispatch(args);
+      const raw = (await dispatch(args)) as CallToolResult & {
+        sent?: boolean;
+        backendLatencyMs?: number;
+        timedOut?: boolean;
+      };
+      const upstreamTimedOut = raw.timedOut;
+      if (typeof raw.backendLatencyMs === "number" && Number.isFinite(raw.backendLatencyMs) && raw.backendLatencyMs >= 0) {
+        measuredBackendMs = Math.round(raw.backendLatencyMs);
+      }
+      if ("sent" in raw || "backendLatencyMs" in raw || "timedOut" in raw) {
+        const { sent: _sent, backendLatencyMs: _bl, timedOut: _to, ...clean } = raw;
+        result = clean as CallToolResult;
+      } else {
+        result = raw;
+      }
       if (result.isError) {
-        resultStatus = /timed? ?out|timeout/i.test(JSON.stringify(result.content ?? "")) ? "timeout" : "error";
+        resultStatus =
+          upstreamTimedOut === true ||
+          /timed? ?out|timeout|device_timeout/i.test(JSON.stringify(result.content ?? ""))
+            ? "timeout"
+            : "error";
       }
     } catch (err) {
-      // gateway failed after dispatch started: final 'error', result_status 'error' (see header)
+      // gateway failed after dispatch started: final 'error', result_status 'timeout' or 'error'
       finalOutcome = "error";
-      resultStatus = "error";
-      errorCode = "gateway_dispatch_failed";
+      const code = (err as { code?: unknown } | null)?.code;
+      const errName = err instanceof Error ? err.name : "";
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isTimeout =
+        code === -32001 ||
+        code === "ETIMEDOUT" ||
+        errName === "TimeoutError" ||
+        /timed? ?out|timeout|device_timeout/i.test(errMsg);
+      resultStatus = isTimeout ? "timeout" : "error";
+      errorCode = isTimeout ? "gateway_dispatch_timeout" : "gateway_dispatch_failed";
       // Security T2.5 L-9: generic message to the agent; details (redacted) stay server-side
       console.error(`[mcp-flow] gateway error on ${callId}: ${redactSecrets(String((err as Error)?.message ?? err))}`);
       result = { isError: true, content: [{ type: "text", text: JSON.stringify({ code: "gateway_error", call_id: callId, message: "The gateway failed to reach the backend." }) }] };
     }
+    const now = this.clock();
+    const gatewayLatencyMs = Math.max(0, Math.round(now - started));
+    const backendLatencyMs = measuredBackendMs ?? Math.max(0, Math.round(now - t0));
+    extra.onMeasured?.({
+      backendLatencyMs,
+      outcome:
+        resultStatus === "timeout"
+          ? "timeout"
+          : finalOutcome === "executed" && resultStatus === "ok"
+            ? "ok"
+            : "error",
+    });
     this.completion(callId, ctx, {
       final_outcome: finalOutcome,
       result_status: resultStatus,
       error_code: errorCode,
-      latency_ms: this.clock() - started,
-      backend_latency_ms: this.clock() - t0,
+      latency_ms: gatewayLatencyMs,
+      backend_latency_ms: backendLatencyMs,
       rule_id: decision.rule?.ruleId ?? null,
       rule_version: decision.rule?.version ?? null,
       grant_id: extra.grantId ?? null,

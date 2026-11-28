@@ -11,6 +11,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { auditActor } from "./call-audit-cols.js";
 import { incrementalVacuum, type IncrementalVacuumResult } from "../db/maintenance.js";
 
+export type CallAuditSort = "audit_id_desc" | "latency_desc" | "backend_latency_desc";
+
 export interface CallAuditFilter {
   from?: string;
   to?: string;
@@ -22,8 +24,19 @@ export interface CallAuditFilter {
   eventType?: "decision" | "completion" | "lifecycle" | "result_read" | "result_purge";
   policyDecision?: "allow" | "deny" | "require_approval";
   finalOutcome?: string;
+  resultStatus?: string;
   callId?: string;
   pendingCallId?: string;
+  minLatencyMs?: number;
+  maxLatencyMs?: number;
+  minBackendLatencyMs?: number;
+  maxBackendLatencyMs?: number;
+}
+
+function numParam(v: unknown): number | undefined {
+  if (v == null || v === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 /** snake_case args/query params -> filter (shared by MCP tools and REST). */
@@ -34,7 +47,12 @@ export function callAuditFilterFrom(a: Record<string, unknown>): CallAuditFilter
     backendSlug: s("backend_slug"), tool: s("tool"),
     eventType: s("event_type") as CallAuditFilter["eventType"],
     policyDecision: s("policy_decision") as CallAuditFilter["policyDecision"],
-    finalOutcome: s("final_outcome"), callId: s("call_id"), pendingCallId: s("pending_call_id"),
+    finalOutcome: s("final_outcome"), resultStatus: s("result_status"),
+    callId: s("call_id"), pendingCallId: s("pending_call_id"),
+    minLatencyMs: numParam(a.min_latency_ms),
+    maxLatencyMs: numParam(a.max_latency_ms),
+    minBackendLatencyMs: numParam(a.min_backend_latency_ms),
+    maxBackendLatencyMs: numParam(a.max_backend_latency_ms),
   };
 }
 
@@ -52,7 +70,8 @@ export const CALL_AUDIT_COLUMNS = [
 const FILTER_COLS: Array<[keyof CallAuditFilter, string]> = [
   ["agentId", "agent_id"], ["keyId", "key_id"], ["projectId", "project_id"], ["backendSlug", "backend_slug"],
   ["tool", "tool"], ["eventType", "event_type"], ["policyDecision", "policy_decision"],
-  ["finalOutcome", "final_outcome"], ["callId", "call_id"], ["pendingCallId", "pending_call_id"],
+  ["finalOutcome", "final_outcome"], ["resultStatus", "result_status"],
+  ["callId", "call_id"], ["pendingCallId", "pending_call_id"],
 ];
 
 function where(workspaceId: string, f: CallAuditFilter, cursor?: number): { sql: string; params: Array<string | number> } {
@@ -72,6 +91,22 @@ function where(workspaceId: string, f: CallAuditFilter, cursor?: number): { sql:
   if (f.to) {
     parts.push("ts < ?");
     params.push(f.to);
+  }
+  if (typeof f.minLatencyMs === "number" && Number.isFinite(f.minLatencyMs)) {
+    parts.push("latency_ms >= ?");
+    params.push(Math.max(0, Math.floor(f.minLatencyMs)));
+  }
+  if (typeof f.maxLatencyMs === "number" && Number.isFinite(f.maxLatencyMs)) {
+    parts.push("latency_ms <= ?");
+    params.push(Math.max(0, Math.floor(f.maxLatencyMs)));
+  }
+  if (typeof f.minBackendLatencyMs === "number" && Number.isFinite(f.minBackendLatencyMs)) {
+    parts.push("backend_latency_ms >= ?");
+    params.push(Math.max(0, Math.floor(f.minBackendLatencyMs)));
+  }
+  if (typeof f.maxBackendLatencyMs === "number" && Number.isFinite(f.maxBackendLatencyMs)) {
+    parts.push("backend_latency_ms <= ?");
+    params.push(Math.max(0, Math.floor(f.maxBackendLatencyMs)));
   }
   if (cursor != null) {
     parts.push("audit_id < ?");
@@ -96,20 +131,39 @@ function decode(r: Record<string, unknown>): CallAuditRow {
   return out as CallAuditRow;
 }
 
-/** Newest first, cursor = audit_id of the last row returned. */
+/** Newest first by default (cursor = audit_id), or sorted by latency (cursor = offset). */
 export function queryCallAudit(
   db: DatabaseSync,
   workspaceId: string,
   filter: CallAuditFilter = {},
-  opts: { limit?: number; cursor?: number } = {},
+  opts: { limit?: number; cursor?: number; sort?: CallAuditSort | string } = {},
 ): { rows: CallAuditRow[]; nextCursor: number | null } {
-  const limit = Math.min(Math.max(Math.floor(opts.limit ?? 100), 1), QUERY_MAX_LIMIT);
-  const w = where(workspaceId, filter, opts.cursor);
+  const rawLimit = Number(opts.limit ?? 100);
+  const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 100, 1), QUERY_MAX_LIMIT);
+  const sort: CallAuditSort =
+    opts.sort === "latency_desc" || opts.sort === "backend_latency_desc" ? opts.sort : "audit_id_desc";
+  if (sort === "audit_id_desc") {
+    const w = where(workspaceId, filter, opts.cursor);
+    const rows = db
+      .prepare(`SELECT ${CALL_AUDIT_COLUMNS.join(", ")} FROM mcpflow_call_audit WHERE ${w.sql} ORDER BY audit_id DESC LIMIT ?`)
+      .all(...w.params, limit + 1) as Record<string, unknown>[];
+    const page = rows.slice(0, limit).map(decode);
+    const nextCursor = rows.length > limit ? Number(page.at(-1)!.audit_id) : null;
+    return { rows: page, nextCursor };
+  }
+  const offset = typeof opts.cursor === "number" && Number.isFinite(opts.cursor) && opts.cursor > 0
+    ? Math.floor(opts.cursor)
+    : 0;
+  const w = where(workspaceId, filter);
+  const orderBy =
+    sort === "latency_desc"
+      ? "ORDER BY latency_ms IS NULL ASC, latency_ms DESC, audit_id DESC"
+      : "ORDER BY backend_latency_ms IS NULL ASC, backend_latency_ms DESC, audit_id DESC";
   const rows = db
-    .prepare(`SELECT ${CALL_AUDIT_COLUMNS.join(", ")} FROM mcpflow_call_audit WHERE ${w.sql} ORDER BY audit_id DESC LIMIT ?`)
-    .all(...w.params, limit + 1) as Record<string, unknown>[];
+    .prepare(`SELECT ${CALL_AUDIT_COLUMNS.join(", ")} FROM mcpflow_call_audit WHERE ${w.sql} ${orderBy} LIMIT ? OFFSET ?`)
+    .all(...w.params, limit + 1, offset) as Record<string, unknown>[];
   const page = rows.slice(0, limit).map(decode);
-  const nextCursor = rows.length > limit ? Number(page.at(-1)!.audit_id) : null;
+  const nextCursor = rows.length > limit ? offset + limit : null;
   return { rows: page, nextCursor };
 }
 

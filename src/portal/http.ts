@@ -1,4 +1,5 @@
 import type { Context, Hono } from "hono";
+import { otpauthQrDataUrl } from "../authz/qr.js";
 import { generateTotpSecret, otpauthUrl } from "../authz/totp.js";
 import { fromBase32, verifyTotp } from "../authz/totp.js";
 import { mfaIsLocked, mfaRecordFailure, mfaRecordSuccess, mfaSubjectKey } from "../authz/mfa-lockout.js";
@@ -251,7 +252,7 @@ export function registerPortalRoutes(
     }
   });
 
-  app.post("/admin/session/mfa/enroll", (c) => {
+  app.post("/admin/session/mfa/enroll", async (c) => {
     const blocked = mutationGuard(c);
     if (blocked) return blocked;
     const token = readPortalCookie(c);
@@ -260,11 +261,20 @@ export function registerPortalRoutes(
       return c.json({ error: "unauthorized" }, 401);
     }
     if (portal.mfaEnrolled(session.userId)) return c.json({ error: "totp already enrolled" }, 409);
-    const secret = generateTotpSecret();
-    portal.beginEnroll(session.userId, secret.base32);
+    const body = (await c.req.json().catch(() => ({}))) as { rotate?: unknown };
+    const rotate = body.rotate === true;
+    const existing = rotate ? null : portal.mfaSecret(session.userId);
+    const base32 =
+      existing && !existing.enrolled ? existing.base32 : generateTotpSecret().base32;
+    if (!existing || existing.enrolled) {
+      portal.beginEnroll(session.userId, base32);
+    }
+    const otpauth = otpauthUrl({ issuer: "mcp-flow", account: session.email, base32 });
+    const qrDataUrl = await otpauthQrDataUrl(otpauth);
     return c.json({
-      otpauth: otpauthUrl({ issuer: "mcp-flow", account: session.email, base32: secret.base32 }),
-      secret: secret.base32,
+      otpauth,
+      secret: base32,
+      qrDataUrl,
     });
   });
 
