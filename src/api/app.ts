@@ -33,6 +33,7 @@ import {
   parseAuthzRequirement,
   requirementNeedsMfa,
 } from "../authz/types.js";
+import { otpauthQrDataUrl } from "../authz/qr.js";
 import { generateTotpSecret, otpauthUrl } from "../authz/totp.js";
 import { operatorSubject, verifyOperatorTotp } from "../authz/operator.js";
 import { hashToken, seal, safeEqualStr } from "../crypto.js";
@@ -1428,6 +1429,7 @@ export function createApp(
     const page = queryCallAudit(store.db, auth.workspaceId, filter, {
       limit: q.limit ? Number(q.limit) : undefined,
       cursor: q.cursor ? Number(q.cursor) : undefined,
+      sort: q.sort || undefined,
     });
     return c.json({ rows: page.rows, next_cursor: page.nextCursor });
   });
@@ -1465,9 +1467,23 @@ export function createApp(
 
   admin.get("/audit", (c) => {
     const auth = c.get("auth");
-    const limit = Number(c.req.query("limit") ?? "50");
-    const before = c.req.query("before") ?? undefined;
-    const events = store.listAudit(auth.workspaceId, { limit, before });
+    const q = c.req.query();
+    const parseNum = (v?: string) => {
+      if (v == null || v === "") return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const events = store.listAudit(auth.workspaceId, {
+      limit: parseNum(q.limit) ?? 50,
+      before: q.before || undefined,
+      backendSlug: q.backend_slug || q.backend || undefined,
+      outcome: q.outcome || undefined,
+      minLatencyMs: parseNum(q.min_latency_ms),
+      maxLatencyMs: parseNum(q.max_latency_ms),
+      minBackendLatencyMs: parseNum(q.min_backend_latency_ms),
+      maxBackendLatencyMs: parseNum(q.max_backend_latency_ms),
+      sort: q.sort || undefined,
+    });
     return c.json({ events });
   });
 
@@ -1767,14 +1783,17 @@ export function createApp(
       auth.kind === "admin"
         ? "env-admin"
         : (auth.keyName ?? auth.keyId ?? "operator");
+    const uri = otpauthUrl({
+      issuer: "mcp-flow",
+      account,
+      base32,
+    });
+    const qrDataUrl = await otpauthQrDataUrl(uri);
     return c.json({
       pending: true,
       secret: base32,
-      otpauthUrl: otpauthUrl({
-        issuer: "mcp-flow",
-        account,
-        base32,
-      }),
+      otpauthUrl: uri,
+      qrDataUrl,
     });
   });
 
