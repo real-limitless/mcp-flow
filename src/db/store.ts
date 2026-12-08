@@ -17,6 +17,8 @@ import type {
   ApiKeyScopes,
   AuditAction,
   AuditEvent,
+  AuditListOptions,
+  AuditOutcome,
   BackendPublic,
   BackendRecord,
   CreateBackendInput,
@@ -176,6 +178,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
   tool TEXT,
   placement TEXT,
   device_id TEXT,
+  gateway_latency_ms INTEGER CHECK (gateway_latency_ms IS NULL OR gateway_latency_ms >= 0),
+  backend_latency_ms INTEGER CHECK (backend_latency_ms IS NULL OR backend_latency_ms >= 0),
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('ok', 'error', 'timeout', 'denied')),
   detail_json TEXT,
   detail_enc TEXT,
   ip TEXT
@@ -562,6 +567,18 @@ function revealAuditDetail(
   return parseAuditJson(r.detail_json);
 }
 
+const AUDIT_OUTCOMES = new Set<AuditOutcome>(["ok", "error", "timeout", "denied"]);
+
+function auditLatencyMs(v: unknown): number | null {
+  if (typeof v !== "number" || !Number.isFinite(v)) return null;
+  return Math.max(0, Math.round(v));
+}
+
+function auditOutcome(v: unknown): AuditOutcome | null {
+  if (typeof v !== "string") return null;
+  return AUDIT_OUTCOMES.has(v as AuditOutcome) ? (v as AuditOutcome) : null;
+}
+
 function mapAuditRow(
   r: Record<string, unknown>,
   masterKey: Buffer,
@@ -578,6 +595,9 @@ function mapAuditRow(
     tool: r.tool == null ? null : String(r.tool),
     placement: r.placement == null ? null : String(r.placement),
     deviceId: r.device_id == null ? null : String(r.device_id),
+    gatewayLatencyMs: r.gateway_latency_ms == null ? null : Number(r.gateway_latency_ms),
+    backendLatencyMs: r.backend_latency_ms == null ? null : Number(r.backend_latency_ms),
+    outcome: auditOutcome(r.outcome),
     detail: revealAuditDetail(masterKey, r),
     ip: r.ip == null ? null : String(r.ip),
   };
@@ -1582,6 +1602,9 @@ export class Store {
     tool?: string | null;
     placement?: string | null;
     deviceId?: string | null;
+    gatewayLatencyMs?: number | null;
+    backendLatencyMs?: number | null;
+    outcome?: AuditOutcome | null;
     detail?: Record<string, unknown> | null;
     ip?: string | null;
   }): void {
@@ -1600,8 +1623,9 @@ export class Store {
       .prepare(
         `INSERT INTO audit_events (
           id, ts, workspace_id, key_id, action, backend_slug, tool, placement,
-          device_id, detail_json, detail_enc, ip
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          device_id, gateway_latency_ms, backend_latency_ms, outcome,
+          detail_json, detail_enc, ip
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         newId("aud"),
@@ -1613,6 +1637,9 @@ export class Store {
         auditIdent(input.tool),
         auditIdent(input.placement),
         auditIdent(input.deviceId),
+        auditLatencyMs(input.gatewayLatencyMs),
+        auditLatencyMs(input.backendLatencyMs),
+        auditOutcome(input.outcome),
         detailJson,
         detailEnc,
         auditIp(input.ip),
@@ -1621,32 +1648,56 @@ export class Store {
 
   listAudit(
     workspaceId: string,
-    opts: { limit?: number; before?: string } = {},
+    opts: AuditListOptions = {},
   ): AuditEvent[] {
-    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 500);
+    const rawLimit = Number(opts.limit ?? 50);
+    const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 50, 1), 500);
     const select = `SELECT
           a.id, a.ts, a.workspace_id, a.key_id, a.action, a.backend_slug, a.tool,
-          a.placement, a.device_id, a.detail_json, a.detail_enc, a.ip,
+          a.placement, a.device_id, a.gateway_latency_ms, a.backend_latency_ms, a.outcome,
+          a.detail_json, a.detail_enc, a.ip,
           k.name AS key_name, k.prefix AS key_prefix
         FROM audit_events a
         LEFT JOIN api_keys k ON k.id = a.key_id`;
-    const rows = (
-      opts.before
-        ? (this.db
-            .prepare(
-              `${select}
-               WHERE a.workspace_id = ? AND a.ts < ?
-               ORDER BY a.ts DESC LIMIT ?`,
-            )
-            .all(workspaceId, opts.before, limit) as Record<string, unknown>[])
-        : (this.db
-            .prepare(
-              `${select}
-               WHERE a.workspace_id = ?
-               ORDER BY a.ts DESC LIMIT ?`,
-            )
-            .all(workspaceId, limit) as Record<string, unknown>[])
-    );
+    const clauses = ["a.workspace_id = ?"];
+    const params: Array<string | number> = [workspaceId];
+    if (opts.before) {
+      clauses.push("a.ts < ?");
+      params.push(opts.before);
+    }
+    if (opts.backendSlug) {
+      clauses.push("a.backend_slug = ?");
+      params.push(opts.backendSlug);
+    }
+    if (opts.outcome) {
+      clauses.push("a.outcome = ?");
+      params.push(opts.outcome);
+    }
+    if (typeof opts.minLatencyMs === "number" && Number.isFinite(opts.minLatencyMs)) {
+      clauses.push("a.gateway_latency_ms >= ?");
+      params.push(Math.max(0, Math.floor(opts.minLatencyMs)));
+    }
+    if (typeof opts.maxLatencyMs === "number" && Number.isFinite(opts.maxLatencyMs)) {
+      clauses.push("a.gateway_latency_ms <= ?");
+      params.push(Math.max(0, Math.floor(opts.maxLatencyMs)));
+    }
+    if (typeof opts.minBackendLatencyMs === "number" && Number.isFinite(opts.minBackendLatencyMs)) {
+      clauses.push("a.backend_latency_ms >= ?");
+      params.push(Math.max(0, Math.floor(opts.minBackendLatencyMs)));
+    }
+    if (typeof opts.maxBackendLatencyMs === "number" && Number.isFinite(opts.maxBackendLatencyMs)) {
+      clauses.push("a.backend_latency_ms <= ?");
+      params.push(Math.max(0, Math.floor(opts.maxBackendLatencyMs)));
+    }
+    const orderBy =
+      opts.sort === "latency_desc"
+        ? "ORDER BY a.gateway_latency_ms IS NULL ASC, a.gateway_latency_ms DESC, a.ts DESC, a.id DESC"
+        : opts.sort === "backend_latency_desc"
+          ? "ORDER BY a.backend_latency_ms IS NULL ASC, a.backend_latency_ms DESC, a.ts DESC, a.id DESC"
+          : "ORDER BY a.ts DESC, a.id DESC";
+    const rows = this.db
+      .prepare(`${select} WHERE ${clauses.join(" AND ")} ${orderBy} LIMIT ?`)
+      .all(...params, limit) as Record<string, unknown>[];
     return rows.map((r) => mapAuditRow(r, this.masterKey));
   }
 

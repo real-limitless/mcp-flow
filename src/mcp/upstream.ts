@@ -40,8 +40,28 @@ export function namespaceTool(slug: string, name: string): string {
   return `${slug}__${name}`;
 }
 
-/** tools/call result plus whether a request was sent to the backend. */
-export type UpstreamCallResult = CallToolResult & { sent: boolean };
+/** tools/call result plus whether a request was sent to the backend and its measured latency. */
+export type UpstreamCallResult = CallToolResult & {
+  sent: boolean;
+  /** Elapsed ms from sending the request to the backend until response/error/timeout arrived. */
+  backendLatencyMs?: number;
+  /** True when the upstream call failed due to a timeout. */
+  timedOut?: boolean;
+};
+
+export interface ToolListBackendTiming {
+  slug: string;
+  source: "cache" | "fetch" | "degraded";
+  latencyMs: number;
+  timedOut: boolean;
+}
+
+export interface ToolListTiming {
+  /** Wall-clock ms spent fetching from upstream backends (null when 0 backends or all cache hits). */
+  backendLatencyMs: number | null;
+  timedOut: boolean;
+  backends: ToolListBackendTiming[];
+}
 
 /**
  * Split "slug__tool". Pass the workspace's backend slugs so a legacy slug containing "__" resolves to
@@ -236,11 +256,17 @@ export class BackendUnavailableError extends Error {
   }
 }
 
-/** SDK request timeout (McpError RequestTimeout -32001). */
-function isRequestTimeout(err: unknown): boolean {
+/** SDK / transport request timeout (McpError RequestTimeout -32001 or timeout error). */
+export function isRequestTimeout(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
+  const name = err instanceof Error ? err.name : "";
   const message = err instanceof Error ? err.message : String(err);
-  return code === -32001 || /request timed out/i.test(message);
+  return (
+    code === -32001 ||
+    code === "ETIMEDOUT" ||
+    name === "TimeoutError" ||
+    /request timed out|timed? ?out|device_timeout/i.test(message)
+  );
 }
 
 export interface UpstreamPoolOptions {
@@ -260,6 +286,8 @@ export interface UpstreamPoolOptions {
   /** First backoff after a process exit / error during init (ms); doubles up to crashBackoffMaxMs. */
   crashBackoffMs?: number;
   crashBackoffMaxMs?: number;
+  /** Optional per-call timeout passed to upstream MCP tools/call requests (ms). */
+  callTimeoutMs?: number;
 }
 
 export const DEFAULT_LIST_WAIT_MS = 5_000;
@@ -316,6 +344,7 @@ export class UpstreamPool {
   private readonly stuckBackoffMaxMs: number;
   private readonly crashBackoffMs: number;
   private readonly crashBackoffMaxMs: number;
+  private readonly callTimeoutMs?: number;
   /** QA v5.5: backendId -> consecutive init failures and the end of the current backoff window. */
   private health = new Map<string, BackendHealth>();
   /** Start time of the in-flight init attempt (callers wait until start + initTimeoutMs at most). */
@@ -345,6 +374,7 @@ export class UpstreamPool {
     this.stuckBackoffMaxMs = Math.max(this.stuckCooldownMs, opts.stuckBackoffMaxMs ?? DEFAULT_STUCK_BACKOFF_MAX_MS);
     this.crashBackoffMs = opts.crashBackoffMs ?? DEFAULT_CRASH_BACKOFF_MS;
     this.crashBackoffMaxMs = Math.max(this.crashBackoffMs, opts.crashBackoffMaxMs ?? DEFAULT_CRASH_BACKOFF_MAX_MS);
+    this.callTimeoutMs = opts.callTimeoutMs;
     store.onBackendRetired((workspaceId, slug, backendId) => {
       this.forgetBackendTools(workspaceId, slug);
       if (!backendId || !this.edgeRouter) return;
@@ -1126,9 +1156,9 @@ export class UpstreamPool {
   private async loadBackendTools(
     backend: BackendRecord,
     refreshIfOlderThan = TOOL_CACHE_MS,
-  ): Promise<{ tools: NamespacedTool[]; source: "cache" | "fetch" | "degraded" }> {
+  ): Promise<{ tools: NamespacedTool[]; source: "cache" | "fetch" | "degraded"; latencyMs: number; timedOut: boolean }> {
     const hit = this.cachedTools(backend, refreshIfOlderThan);
-    if (hit) return { tools: hit, source: "cache" };
+    if (hit) return { tools: hit, source: "cache", latencyMs: 0, timedOut: false };
 
     const fp = toolListFingerprint(backend);
     const cached = this.toolLists.get(backend.id);
@@ -1141,7 +1171,7 @@ export class UpstreamPool {
       cached.blockedUntil > Date.now() &&
       !pooledStale
     ) {
-      return { tools: cached.tools, source: "degraded" };
+      return { tools: cached.tools, source: "degraded", latencyMs: 0, timedOut: false };
     }
 
     const generation = this.generation;
@@ -1157,13 +1187,14 @@ export class UpstreamPool {
     job.catch(() => {});
     try {
       const tools = await this.withListCap(backend, job);
+      const elapsed = Math.max(0, Date.now() - started);
       if (forceRefresh) this.writeReady(backend, tools, generation);
       console.error(
-        `[mcp-flow] tools/list: backend ${backend.slug} ${tools.length} tools in ${Date.now() - started} ms`,
+        `[mcp-flow] tools/list: backend ${backend.slug} ${tools.length} tools in ${elapsed} ms`,
       );
-      return { tools, source: "fetch" };
+      return { tools, source: "fetch", latencyMs: elapsed, timedOut: false };
     } catch (err) {
-      const elapsed = Date.now() - started;
+      const elapsed = Math.max(0, Date.now() - started);
       const timedOut =
         err instanceof ListTimeout ||
         (err instanceof Error && /device_timeout/i.test(err.message));
@@ -1186,7 +1217,7 @@ export class UpstreamPool {
             ? `[mcp-flow] tools/list: backend ${backend.slug} degraded (${reason}) after ${elapsed} ms; serving ${stale.length} cached tools`
             : `[mcp-flow] tools/list: backend ${backend.slug} not ready after ${this.listWaitMs} ms; omitted from this listing`,
         );
-        return { tools: stale, source: "degraded" };
+        return { tools: stale, source: "degraded", latencyMs: elapsed, timedOut: true };
       }
       const reason = publicUpstreamError(err);
       console.error(`[mcp-flow] tools/list failed for backend ${backend.slug}:`, reason);
@@ -1195,22 +1226,28 @@ export class UpstreamPool {
       }
       const stale = cached && cached.fingerprint === fp ? cached.tools : [];
       this.markDegraded(backend, reason, stale, 0, generation);
-      return { tools: stale, source: "degraded" };
+      return { tools: stale, source: "degraded", latencyMs: elapsed, timedOut: false };
     }
   }
 
   /**
-   * All enabled backends' tools. Each backend is capped at listWaitMs. A fresh per-backend
-   * cache is returned without a fetch so a new session does not fan out. A backend that misses
-   * the cap is marked degraded; its connect keeps running and a later list picks up the tools.
+   * All enabled backends' tools plus per-backend fetch timing for audit logging.
    */
-  async listNamespacedTools(workspaceId: string, onlySlugs?: ReadonlySet<string>): Promise<NamespacedTool[]> {
+  async listNamespacedToolsWithTiming(
+    workspaceId: string,
+    onlySlugs?: ReadonlySet<string>,
+  ): Promise<{ tools: NamespacedTool[]; timing: ToolListTiming }> {
     const started = Date.now();
     // QA v5.5 note A: a caller scoped to a project never waits on (or starts) backends outside it
     const backends = this.store.listEnabledBackends(workspaceId).filter((b) => !onlySlugs || onlySlugs.has(b.slug));
     // QA v5.6 check 6: resolution set read up front (sync), never after the awaits below (store may be closed)
     const slugs = this.backendSlugs(workspaceId);
-    const parts = await Promise.all(backends.map((backend) => this.loadBackendTools(backend)));
+    const parts = await Promise.all(
+      backends.map(async (backend) => ({
+        slug: backend.slug,
+        ...(await this.loadBackendTools(backend)),
+      })),
+    );
     const out = parts.flatMap((part) => part.tools);
 
     // QA v5.6 check 6: a name owned by a longer slug ("a__b__echo" -> "a__b") is never listed for the
@@ -1226,10 +1263,32 @@ export class UpstreamPool {
     const cache = parts.filter((part) => part.source === "cache").length;
     const fetched = parts.filter((part) => part.source === "fetch").length;
     const degraded = parts.filter((part) => part.source === "degraded").length;
+    const elapsed = Math.max(0, Date.now() - started);
     console.error(
-      `[mcp-flow] tools/list: ${listed.length} tools, cache ${cache}, fetched ${fetched}, degraded ${degraded} in ${Date.now() - started} ms`,
+      `[mcp-flow] tools/list: ${listed.length} tools, cache ${cache}, fetched ${fetched}, degraded ${degraded} in ${elapsed} ms`,
     );
-    return listed;
+    const contacted = parts.some((part) => part.source !== "cache");
+    const timing: ToolListTiming = {
+      backendLatencyMs: contacted ? elapsed : null,
+      timedOut: parts.some((part) => part.timedOut),
+      backends: parts.map((part) => ({
+        slug: part.slug,
+        source: part.source,
+        latencyMs: part.latencyMs,
+        timedOut: part.timedOut,
+      })),
+    };
+    return { tools: listed, timing };
+  }
+
+  /**
+   * All enabled backends' tools. Each backend is capped at listWaitMs. A fresh per-backend
+   * cache is returned without a fetch so a new session does not fan out. A backend that misses
+   * the cap is marked degraded; its connect keeps running and a later list picks up the tools.
+   */
+  async listNamespacedTools(workspaceId: string, onlySlugs?: ReadonlySet<string>): Promise<NamespacedTool[]> {
+    const { tools } = await this.listNamespacedToolsWithTiming(workspaceId, onlySlugs);
+    return tools;
   }
 
   /** Per-backend listing state for the workspace. Disabled backends are omitted. */
@@ -1342,10 +1401,18 @@ export class UpstreamPool {
     };
   }
 
-  private upstreamError(slug: string, err: unknown, sent: boolean): UpstreamCallResult {
+  private upstreamError(
+    slug: string,
+    err: unknown,
+    sent: boolean,
+    backendLatencyMs?: number,
+    timedOut?: boolean,
+  ): UpstreamCallResult {
     return {
       isError: true,
       sent,
+      ...(backendLatencyMs !== undefined ? { backendLatencyMs } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
       content: [
         {
           type: "text",
@@ -1379,6 +1446,7 @@ export class UpstreamPool {
     if (allow && !allow.has(parsed.tool)) return this.notSent("tool not found");
 
     const placement = parsePlacement(backend);
+    const attemptStart = Date.now();
 
     try {
       if (
@@ -1387,32 +1455,58 @@ export class UpstreamPool {
       ) {
         if (!this.edgeRouter) return this.notSent("tool not found");
         let tools;
+        const listStart = Date.now();
         try {
           tools = await this.edgeRouter.listTools(backend);
         } catch (err) {
-          return this.upstreamError(backend.slug, err, false);
+          return this.upstreamError(
+            backend.slug,
+            err,
+            false,
+            Math.max(0, Date.now() - listStart),
+            isRequestTimeout(err),
+          );
         }
         if (!tools.some((tool) => tool.name === parsed.tool)) {
           return this.notSent("tool not found");
         }
+        const callStart = Date.now();
         try {
           const result = await this.edgeRouter.callTool(
             backend,
             parsed.tool,
             args ?? {},
           );
-          return { ...result, sent: true };
+          return {
+            ...result,
+            sent: true,
+            backendLatencyMs: Math.max(0, Date.now() - callStart),
+          };
         } catch (err) {
-          return this.upstreamError(backend.slug, err, !isPreWriteRejection(err));
+          return this.upstreamError(
+            backend.slug,
+            err,
+            !isPreWriteRejection(err),
+            Math.max(0, Date.now() - callStart),
+            isRequestTimeout(err),
+          );
         }
       }
 
       let pooled;
+      const connectStart = Date.now();
       try {
         pooled = await this.getClient(backend);
       } catch (err) {
         if (isTransportOrConnectionError(err)) await this.retire(backend.id);
-        return this.upstreamError(backend.slug, err, false);
+        return this.upstreamError(
+          backend.slug,
+          err,
+          false,
+          Math.max(0, Date.now() - connectStart),
+          isRequestTimeout(err) ||
+            (err instanceof BackendUnavailableError && err.cause === "init_timeout"),
+        );
       }
       if (!pooled.tools.some((tool) => tool.name === parsed.tool)) {
         return this.notSent("tool not found");
@@ -1447,18 +1541,33 @@ export class UpstreamPool {
       }) as Transport["send"];
       pooled.transport.onmessage = wrappedOnMessage;
       pooled.transport.send = wrappedSend;
+      const callStart = Date.now();
       try {
-        const result = await pooled.client.callTool({
-          name: parsed.tool,
-          arguments: args ?? {},
-        });
-        return { ...(result as CallToolResult), sent: true };
+        const result = await pooled.client.callTool(
+          {
+            name: parsed.tool,
+            arguments: args ?? {},
+          },
+          undefined,
+          this.callTimeoutMs ? { timeout: this.callTimeoutMs } : undefined,
+        );
+        return {
+          ...(result as CallToolResult),
+          sent: true,
+          backendLatencyMs: Math.max(0, Date.now() - callStart),
+        };
       } catch (err) {
         if (!acknowledged || isTransportOrConnectionError(err)) {
           pooled.dead = true;
           await this.retire(backend.id);
         }
-        return this.upstreamError(backend.slug, err, acknowledged);
+        return this.upstreamError(
+          backend.slug,
+          err,
+          acknowledged,
+          Math.max(0, Date.now() - callStart),
+          isRequestTimeout(err),
+        );
       } finally {
         if (pooled.transport.send === wrappedSend) pooled.transport.send = previousSend;
         if (pooled.transport.onmessage === wrappedOnMessage) {
@@ -1467,7 +1576,13 @@ export class UpstreamPool {
       }
     } catch (err) {
       if (isTransportOrConnectionError(err)) await this.retire(backend.id);
-      return this.upstreamError(backend.slug, err, false);
+      return this.upstreamError(
+        backend.slug,
+        err,
+        false,
+        Math.max(0, Date.now() - attemptStart),
+        isRequestTimeout(err),
+      );
     }
   }
 

@@ -766,6 +766,9 @@ export function toolCallAuditDetail(input: {
   reason?: string;
   meta?: boolean;
   durationMs?: number;
+  gatewayLatencyMs?: number;
+  backendLatencyMs?: number | null;
+  outcome?: "ok" | "error" | "timeout" | "denied";
   extra?: Record<string, unknown>;
 }): Record<string, unknown> {
   const detail: Record<string, unknown> = {};
@@ -797,6 +800,15 @@ export function toolCallAuditDetail(input: {
   }
   if (input.durationMs !== undefined) {
     detail.durationMs = input.durationMs;
+  }
+  if (input.gatewayLatencyMs !== undefined) {
+    detail.gatewayLatencyMs = input.gatewayLatencyMs;
+  }
+  if (input.backendLatencyMs !== undefined && input.backendLatencyMs !== null) {
+    detail.backendLatencyMs = input.backendLatencyMs;
+  }
+  if (input.outcome !== undefined) {
+    detail.outcome = input.outcome;
   }
   if (input.extra) {
     Object.assign(detail, input.extra);

@@ -23,13 +23,14 @@ function showErr(msg) {
 }
 
 async function api(path, opts = {}) {
+  const { noReprompt, ...fetchOpts } = opts;
   const res = await fetch(path, {
-    ...opts,
+    ...fetchOpts,
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
       "X-Mcp-Flow-Request": "1",
-      ...(opts.headers || {}),
+      ...(fetchOpts.headers || {}),
     },
   });
   const text = await res.text();
@@ -45,9 +46,13 @@ async function api(path, opts = {}) {
     // 403 = valid token that isn't permitted: report it, never clear the token.
     // 401: drop ONLY the admin token (memory + sessionStorage), re-prompt in
     // place. No retry with the old token, no reload, tab kept.
-    if (res.status === 401) promptAdminToken();
+    if (res.status === 401 && !noReprompt) promptAdminToken();
     const err = new Error(
-      res.status === 401 ? REPROMPT_MSG : res.status === 403 ? notPermittedMsg(body.error) : code,
+      res.status === 401 && !noReprompt
+        ? REPROMPT_MSG
+        : res.status === 403
+          ? notPermittedMsg(body.error)
+          : code,
     );
     err.status = res.status;
     err.code = code;
@@ -2441,25 +2446,111 @@ function auditKeyHtml(e) {
   return `<span class="pill off">env / system</span>`;
 }
 
-function auditStatusPills(detail) {
+const auditFilters = {
+  backend: "",
+  outcome: "",
+  minLatencyMs: "",
+  minBackendLatencyMs: "",
+  sort: "ts_desc",
+};
+
+function auditLatencies(e, detail) {
   const d = detail || {};
+  const gw =
+    typeof e.gatewayLatencyMs === "number"
+      ? e.gatewayLatencyMs
+      : typeof d.gatewayLatencyMs === "number"
+        ? d.gatewayLatencyMs
+        : typeof d.durationMs === "number"
+          ? d.durationMs
+          : null;
+  const be =
+    typeof e.backendLatencyMs === "number"
+      ? e.backendLatencyMs
+      : typeof d.backendLatencyMs === "number"
+        ? d.backendLatencyMs
+        : null;
+  const outcome =
+    e.outcome ||
+    (typeof d.outcome === "string" ? d.outcome : null) ||
+    (d.denied ? "denied" : d.isError === true ? "error" : d.isError === false ? "ok" : null);
+  return { gw, be, outcome };
+}
+
+function auditStatusPills(e, detail) {
+  const d = detail || {};
+  const { gw, be, outcome } = auditLatencies(e, d);
   const pills = [];
-  if (d.denied) {
+  if (d.denied || outcome === "denied") {
     pills.push(
       `<span class="pill deny">denied${d.reason ? ": " + esc(d.reason) : ""}</span>`,
     );
+  } else if (outcome === "timeout") {
+    pills.push(`<span class="pill warn">timeout</span>`);
+  } else if (outcome === "error") {
+    pills.push(`<span class="pill deny">error</span>`);
+  } else if (outcome === "ok") {
+    pills.push(`<span class="pill on">ok</span>`);
   }
   if (d.meta) pills.push(`<span class="pill vault">meta</span>`);
-  if (d.isError === true) pills.push(`<span class="pill deny">error</span>`);
-  else if (d.isError === false && !d.denied)
-    pills.push(`<span class="pill on">ok</span>`);
-  if (d.durationMs != null)
-    pills.push(`<span class="pill">${esc(d.durationMs)} ms</span>`);
+  if (be != null) {
+    pills.push(
+      `<span class="pill accent" title="Backend MCP server latency">be ${esc(be)} ms</span>`,
+    );
+  }
+  if (gw != null) {
+    const overhead = be != null ? Math.max(0, gw - be) : null;
+    const tip =
+      overhead != null
+        ? `Gateway total latency (proxy overhead ${overhead} ms)`
+        : "Gateway total latency";
+    pills.push(`<span class="pill" title="${escAttr(tip)}">gw ${esc(gw)} ms</span>`);
+  }
   return pills.join("") || `<span class="pill off">—</span>`;
 }
 
-function auditExpandBody(detail) {
+function auditTimingHtml(e, detail) {
   const d = detail || {};
+  const { gw, be, outcome } = auditLatencies(e, d);
+  const backends = Array.isArray(d.backends) ? d.backends : [];
+  if (gw == null && be == null && !backends.length) return "";
+  const overhead = gw != null && be != null ? Math.max(0, gw - be) : null;
+  const chips = [];
+  if (gw != null) {
+    chips.push(
+      `<span class="audit-timing-stat"><span class="mute">gateway</span><span class="mono">${esc(gw)} ms</span></span>`,
+    );
+  }
+  if (be != null) {
+    chips.push(
+      `<span class="audit-timing-stat"><span class="mute">backend</span><span class="mono">${esc(be)} ms</span></span>`,
+    );
+  }
+  if (overhead != null) {
+    chips.push(
+      `<span class="audit-timing-stat"><span class="mute">proxy overhead</span><span class="mono">${esc(overhead)} ms</span></span>`,
+    );
+  }
+  if (outcome) {
+    chips.push(
+      `<span class="audit-timing-stat"><span class="mute">outcome</span><span class="mono">${esc(outcome)}</span></span>`,
+    );
+  }
+  const backendChips = backends.length
+    ? `<div class="audit-timing-backends">${backends
+        .map((b) => {
+          const cls = b.timedOut ? "warn" : b.source === "degraded" ? "deny" : b.source === "fetch" ? "accent" : "off";
+          const label = b.timedOut ? "timeout" : b.source || "ok";
+          return `<span class="pill ${cls}">${esc(b.slug)}: ${esc(b.latencyMs)} ms (${esc(label)})</span>`;
+        })
+        .join("")}</div>`
+    : "";
+  return `<div class="audit-timing">${chips.join("")}${backendChips}</div>`;
+}
+
+function auditExpandBody(e, detail) {
+  const d = detail || {};
+  const timingHtml = auditTimingHtml(e, d);
   const hasArgs = d.arguments !== undefined;
   const hasResult = d.result !== undefined;
   const known = new Set([
@@ -2467,6 +2558,10 @@ function auditExpandBody(detail) {
     "reason",
     "meta",
     "durationMs",
+    "gatewayLatencyMs",
+    "backendLatencyMs",
+    "outcome",
+    "backends",
     "isError",
     "arguments",
     "result",
@@ -2477,34 +2572,37 @@ function auditExpandBody(detail) {
   }
   const hasRest = Object.keys(rest).length > 0;
 
-  if (!hasArgs && !hasResult && !hasRest) {
+  if (!timingHtml && !hasArgs && !hasResult && !hasRest) {
     return `<div class="audit-empty muted">No detail payload</div>`;
   }
 
-  const reqPre = hasArgs
-    ? `<pre class="audit-payload">${esc(prettyJson(d.arguments))}</pre>`
-    : `<div class="audit-empty muted">No request arguments</div>`;
-  const resPre = hasResult
-    ? `<pre class="audit-payload">${esc(prettyJson(d.result))}</pre>`
-    : `<div class="audit-empty muted">No response body</div>`;
+  let html = timingHtml;
+  if (hasArgs || hasResult) {
+    const reqPre = hasArgs
+      ? `<pre class="audit-payload">${esc(prettyJson(d.arguments))}</pre>`
+      : `<div class="audit-empty muted">No request arguments</div>`;
+    const resPre = hasResult
+      ? `<pre class="audit-payload">${esc(prettyJson(d.result))}</pre>`
+      : `<div class="audit-empty muted">No response body</div>`;
 
-  let html = `
-    <div class="audit-split">
-      <div class="audit-pane">
-        <div class="audit-pane-head">
-          <span>Request</span>
-          <span class="mute">arguments</span>
+    html += `
+      <div class="audit-split">
+        <div class="audit-pane">
+          <div class="audit-pane-head">
+            <span>Request</span>
+            <span class="mute">arguments</span>
+          </div>
+          <div class="audit-pane-body">${reqPre}</div>
         </div>
-        <div class="audit-pane-body">${reqPre}</div>
-      </div>
-      <div class="audit-pane">
-        <div class="audit-pane-head">
-          <span>Response</span>
-          <span class="mute">result</span>
+        <div class="audit-pane">
+          <div class="audit-pane-head">
+            <span>Response</span>
+            <span class="mute">result</span>
+          </div>
+          <div class="audit-pane-body">${resPre}</div>
         </div>
-        <div class="audit-pane-body">${resPre}</div>
-      </div>
-    </div>`;
+      </div>`;
+  }
 
   if (hasRest) {
     html += `
@@ -2563,17 +2661,29 @@ function wireAuditList(root) {
 }
 
 async function renderAudit() {
-  const { events } = await api("/v1/audit?limit=80");
+  const qs = new URLSearchParams({ limit: "80" });
+  if (auditFilters.backend.trim()) qs.set("backend_slug", auditFilters.backend.trim());
+  if (auditFilters.outcome) qs.set("outcome", auditFilters.outcome);
+  if (auditFilters.minLatencyMs !== "") qs.set("min_latency_ms", String(auditFilters.minLatencyMs));
+  if (auditFilters.minBackendLatencyMs !== "") {
+    qs.set("min_backend_latency_ms", String(auditFilters.minBackendLatencyMs));
+  }
+  if (auditFilters.sort && auditFilters.sort !== "ts_desc") qs.set("sort", auditFilters.sort);
+
+  const { events } = await api(`/v1/audit?${qs.toString()}`);
   const listHtml = events.length
     ? events
         .map((e, i) => {
           const d = e.detail || {};
+          const { gw, be } = auditLatencies(e, d);
           const expandable =
+            gw != null ||
+            be != null ||
             d.arguments !== undefined ||
             d.result !== undefined ||
             (d && Object.keys(d).some(
               (k) =>
-                !["denied", "reason", "meta", "durationMs", "isError"].includes(k),
+                !["denied", "reason", "meta", "durationMs", "gatewayLatencyMs", "backendLatencyMs", "outcome", "isError"].includes(k),
             ));
           return `
           <article class="audit-item" data-audit-item data-action="${esc(e.action)}" data-idx="${i}">
@@ -2588,7 +2698,7 @@ async function renderAudit() {
                 ${auditKeyHtml(e)}
                 <span class="mono dim">${esc(e.backendSlug || "")}</span>
                 <span class="mono dim">${esc(e.deviceId || "")}</span>
-                <span class="audit-meta">${auditStatusPills(d)}</span>
+                <span class="audit-meta">${auditStatusPills(e, d)}</span>
               </span>
             </button>
             <div class="audit-expand" data-audit-body hidden>
@@ -2598,34 +2708,94 @@ async function renderAudit() {
                       <span class="mute">actor</span>
                       ${auditKeyHtml(e)}
                       <span class="mono dim">${esc(e.keyId || "no key id")}</span>
-                    </div>${auditExpandBody(d)}`
+                    </div>${auditExpandBody(e, d)}`
                   : ""
               }
             </div>
           </article>`;
         })
         .join("")
-    : `<p class="muted">No events yet</p>`;
+    : `<p class="muted">No matching events</p>`;
 
+  const sel = (val, cur) => (val === cur ? " selected" : "");
   $("#tab-audit").innerHTML = `
     ${surface(
       "Audit",
       `
       <div class="audit-toolbar">
-        <p class="muted" style="margin:0;flex:1">
-          Actor is the API key that performed the action. Click a row to expand the request and the response.
+        <p class="muted audit-toolbar-note">
+          Actor is the API key that performed the action. Latency pills show backend (<span class="mono">be</span>) and gateway total (<span class="mono">gw</span>) elapsed ms.
         </p>
         <div class="row-actions">
           <button type="button" class="pill-btn ghost" data-audit-expand-calls>Expand calls</button>
           <button type="button" class="pill-btn ghost" data-audit-collapse>Collapse all</button>
         </div>
       </div>
+      <form class="audit-filters" id="auditFilterForm">
+        <label class="audit-filter-field">
+          <span>Backend</span>
+          <input id="auditFilterBackend" class="mono" placeholder="all" value="${escAttr(auditFilters.backend)}" />
+        </label>
+        <label class="audit-filter-field">
+          <span>Outcome</span>
+          <select id="auditFilterOutcome">
+            <option value=""${sel("", auditFilters.outcome)}>All</option>
+            <option value="ok"${sel("ok", auditFilters.outcome)}>ok</option>
+            <option value="error"${sel("error", auditFilters.outcome)}>error</option>
+            <option value="timeout"${sel("timeout", auditFilters.outcome)}>timeout</option>
+            <option value="denied"${sel("denied", auditFilters.outcome)}>denied</option>
+          </select>
+        </label>
+        <label class="audit-filter-field">
+          <span>Min gw (ms)</span>
+          <input id="auditFilterMinGw" type="number" min="0" step="1" placeholder="0" value="${escAttr(auditFilters.minLatencyMs)}" />
+        </label>
+        <label class="audit-filter-field">
+          <span>Min be (ms)</span>
+          <input id="auditFilterMinBe" type="number" min="0" step="1" placeholder="0" value="${escAttr(auditFilters.minBackendLatencyMs)}" />
+        </label>
+        <label class="audit-filter-field">
+          <span>Sort</span>
+          <select id="auditSort">
+            <option value="ts_desc"${sel("ts_desc", auditFilters.sort)}>Newest first</option>
+            <option value="latency_desc"${sel("latency_desc", auditFilters.sort)}>Slowest gateway</option>
+            <option value="backend_latency_desc"${sel("backend_latency_desc", auditFilters.sort)}>Slowest backend</option>
+          </select>
+        </label>
+        <div class="audit-filter-actions">
+          <button type="submit" class="pill-btn primary">Filter</button>
+          <button type="button" class="pill-btn ghost" id="auditFilterReset">Reset</button>
+        </div>
+      </form>
       <div class="audit-list" id="auditList">
         ${listHtml}
       </div>
     `,
-      `${events.length} recent`,
+      `${events.length} shown`,
     )}`;
+
+  const syncAndReload = () => {
+    auditFilters.backend = $("#auditFilterBackend")?.value || "";
+    auditFilters.outcome = $("#auditFilterOutcome")?.value || "";
+    auditFilters.minLatencyMs = $("#auditFilterMinGw")?.value || "";
+    auditFilters.minBackendLatencyMs = $("#auditFilterMinBe")?.value || "";
+    auditFilters.sort = $("#auditSort")?.value || "ts_desc";
+    void renderAudit().catch((e) => showErr(e.message));
+  };
+  $("#auditFilterForm")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    syncAndReload();
+  });
+  $("#auditFilterOutcome")?.addEventListener("change", syncAndReload);
+  $("#auditSort")?.addEventListener("change", syncAndReload);
+  $("#auditFilterReset")?.addEventListener("click", () => {
+    auditFilters.backend = "";
+    auditFilters.outcome = "";
+    auditFilters.minLatencyMs = "";
+    auditFilters.minBackendLatencyMs = "";
+    auditFilters.sort = "ts_desc";
+    void renderAudit().catch((e) => showErr(e.message));
+  });
 
   const list = $("#auditList");
   if (list) wireAuditList(list.closest(".panel-pad") || list.parentElement);
@@ -2634,9 +2804,33 @@ async function renderAudit() {
 let approvalsPoll = null;
 let approvalsTick = null;
 let lastPendingSig = "";
-let lastMfaBeginSecret = "";
+let lastMfaBegin = null;
 let lastPushNote = "";
 let deferredInstallPrompt = null;
+
+function formatTotpSecret(secret) {
+  const clean = String(secret || "").replace(/\s+/g, "").toUpperCase();
+  return clean.replace(/(.{4})(?=.)/g, "$1 ");
+}
+
+async function copyTextWithFeedback(btn, text, fallbackLabel = "Copy") {
+  if (!btn || !text) return;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch {
+    ok = false;
+  }
+  const orig = btn.dataset.origLabel || btn.textContent || fallbackLabel;
+  btn.dataset.origLabel = orig;
+  btn.textContent = ok ? "Copied" : "Copy failed";
+  btn.classList.toggle("copied", ok);
+  setTimeout(() => {
+    btn.textContent = orig;
+    btn.classList.remove("copied");
+  }, 1400);
+}
 let adminSwReg = null;
 
 function approvalsDeepId() {
@@ -2875,14 +3069,35 @@ async function renderApprovals(force = false) {
         <div class="row-actions">
           <button type="button" class="pill-btn primary" id="mfaBegin">Begin enroll</button>
         </div>
-        <div id="mfaBeginOut" ${lastMfaBeginSecret ? "" : "hidden"}>
+        <div id="mfaBeginOut" ${lastMfaBegin ? "" : "hidden"}>
           ${
-            lastMfaBeginSecret
-              ? `<p class="muted" style="margin:12px 0 6px">Secret (once)</p><div class="mfa-secret">${esc(lastMfaBeginSecret)}</div>`
+            lastMfaBegin
+              ? `<div class="mfa-enroll mfa-enroll-spaced">
+                  ${
+                    lastMfaBegin.qrDataUrl
+                      ? `<div class="mfa-qr-wrap"><img class="mfa-qr" width="200" height="200" src="${escAttr(lastMfaBegin.qrDataUrl)}" alt="Operator authenticator QR code" /></div>`
+                      : ""
+                  }
+                  <div class="mfa-manual">
+                    <span class="field-label">Manual setup key (shown once)</span>
+                    <div class="mfa-secret-row">
+                      <code class="mono mfa-secret-code">${esc(formatTotpSecret(lastMfaBegin.secret))}</code>
+                      <button type="button" id="opMfaCopySecret" class="pill-btn ghost">Copy key</button>
+                    </div>
+                  </div>
+                  ${
+                    lastMfaBegin.otpauthUrl
+                      ? `<details class="fold mfa-uri-details">
+                          <summary>Show otpauth URI</summary>
+                          <code class="mono mfa-otpauth">${esc(lastMfaBegin.otpauthUrl)}</code>
+                        </details>`
+                      : ""
+                  }
+                </div>`
               : ""
           }
           <div class="form-grid" style="margin-top:12px">
-            <label class="form-field"><span>Confirm TOTP</span><input id="mfaConfirmTotp" class="mono" inputmode="numeric" maxlength="8" /></label>
+            <label class="form-field"><span>Confirm TOTP</span><input id="mfaConfirmTotp" class="mono" inputmode="numeric" maxlength="8" placeholder="123456" /></label>
           </div>
           <div class="row-actions" style="margin-top:10px">
             <button type="button" class="pill-btn primary" id="mfaConfirm">Confirm</button>
@@ -3005,11 +3220,19 @@ async function renderApprovals(force = false) {
         method: "POST",
         body: JSON.stringify({}),
       });
-      lastMfaBeginSecret = body.secret || "";
+      lastMfaBegin = {
+        secret: body.secret || "",
+        otpauthUrl: body.otpauthUrl || "",
+        qrDataUrl: body.qrDataUrl || "",
+      };
       await renderApprovals(true);
     } catch (e) {
       showErr(e.message);
     }
+  });
+
+  $("#opMfaCopySecret")?.addEventListener("click", (ev) => {
+    void copyTextWithFeedback(ev.currentTarget, lastMfaBegin?.secret || "", "Copy key");
   });
 
   $("#mfaConfirm")?.addEventListener("click", async () => {
@@ -3017,8 +3240,10 @@ async function renderApprovals(force = false) {
       await api("/v1/operators/mfa/confirm", {
         method: "POST",
         body: JSON.stringify({ totp: $("#mfaConfirmTotp")?.value?.trim() }),
+        noReprompt: true,
       });
-      lastMfaBeginSecret = "";
+      lastMfaBegin = null;
+      showErr("");
       await renderApprovals(true);
     } catch (e) {
       showErr(e.message);
@@ -3030,7 +3255,9 @@ async function renderApprovals(force = false) {
       await api("/v1/operators/mfa/disable", {
         method: "POST",
         body: JSON.stringify({ totp: $("#mfaDisableTotp")?.value?.trim() }),
+        noReprompt: true,
       });
+      showErr("");
       await renderApprovals(true);
     } catch (e) {
       showErr(e.message);
@@ -4181,10 +4408,21 @@ function bootstrapSignInMessage(reason) {
   return "That bootstrap token was not accepted (bootstrap_rejected).";
 }
 
+let portalEnrollLoadedFor = "";
+let portalEnrollRawSecret = "";
+
+function setGateError(msg) {
+  const err = $("#gateErr");
+  if (!err) return;
+  err.hidden = !msg;
+  err.textContent = msg || "";
+}
+
 function applySession(session) {
   const shell = $(".shell");
   const gate = $("#gate");
   const signedIn = session.state === "bootstrap" || session.state === "user";
+  const inMfa = session.state === "mfa";
   if (shell) shell.hidden = !signedIn;
   if (gate) gate.hidden = signedIn;
   const setup = $("#tabSetup");
@@ -4199,9 +4437,17 @@ function applySession(session) {
   }
   const logout = $("#logout");
   if (logout) logout.hidden = !signedIn;
+  const gateTitle = $("#gateTitle");
+  if (gateTitle) {
+    gateTitle.textContent = inMfa
+      ? session.mfaEnrolled
+        ? "Authenticator verification"
+        : "Set up authenticator"
+      : "Sign in";
+  }
   const googleReady = Boolean(session.googleConfigured && session.redirectUri);
   const google = $("#gateGoogleWrap");
-  if (google) google.hidden = !googleReady;
+  if (google) google.hidden = !googleReady || inMfa;
   const googleOff = $("#gateGoogleOff");
   if (googleOff) {
     const portalError = new URLSearchParams(location.search).get("portal_error");
@@ -4210,16 +4456,39 @@ function applySession(session) {
     if (showOff) googleOff.textContent = googleOffText(session);
   }
   const boot = $("#gateBootstrap");
-  if (boot) boot.hidden = Boolean(session.platformLoginsEnabled) || session.state === "mfa";
+  if (boot) boot.hidden = Boolean(session.platformLoginsEnabled) || inMfa;
   const mfa = $("#gateMfa");
-  if (mfa) mfa.hidden = session.state !== "mfa";
-  const err = $("#gateErr");
+  if (mfa) mfa.hidden = !inMfa;
   const params = new URLSearchParams(location.search);
-  if (err && params.get("portal_error") && session.state === "anonymous") {
-    err.hidden = false;
-    err.textContent = portalSignInMessage(params.get("portal_error"), session);
+  if (params.get("portal_error") && session.state === "anonymous") {
+    setGateError(portalSignInMessage(params.get("portal_error"), session));
+  } else if (signedIn) {
+    setGateError("");
   }
-  if (session.state === "mfa" && !session.mfaEnrolled) void showEnroll();
+  const enrollBox = $("#mfaEnrollBox");
+  const help = $("#mfaHelp");
+  if (inMfa) {
+    if (session.mfaEnrolled) {
+      portalEnrollLoadedFor = "";
+      portalEnrollRawSecret = "";
+      if (enrollBox) enrollBox.hidden = true;
+      if (help) {
+        help.textContent = session.email
+          ? `Signed in as ${session.email}. Enter the 6-digit code from your authenticator app.`
+          : "Enter the 6-digit code from your authenticator app.";
+      }
+    } else {
+      const key = session.email || "mfa";
+      if (portalEnrollLoadedFor !== key) {
+        portalEnrollLoadedFor = key;
+        void showEnroll(session.email || "");
+      }
+    }
+  } else {
+    portalEnrollLoadedFor = "";
+    portalEnrollRawSecret = "";
+    if (enrollBox) enrollBox.hidden = true;
+  }
   const wsSwitch = $("#wsSwitch");
   if (wsSwitch) {
     const list = session.workspaces || [];
@@ -4231,18 +4500,40 @@ function applySession(session) {
   if (signedIn && document.querySelector("#tab-setup.active")) void renderSetup();
 }
 
-async function showEnroll() {
+async function showEnroll(email = "") {
   try {
-    const body = await api("/admin/session/mfa/enroll", { method: "POST", body: "{}" });
-    const el = $("#mfaSecret");
+    const body = await api("/admin/session/mfa/enroll", {
+      method: "POST",
+      body: "{}",
+      noReprompt: true,
+    });
+    const box = $("#mfaEnrollBox");
+    const qrWrap = $("#mfaQrWrap");
+    const qr = $("#mfaQr");
+    const secretEl = $("#mfaSecret");
+    const otpEl = $("#mfaOtpauth");
     const help = $("#mfaHelp");
-    if (help) help.textContent = "Add this secret to an authenticator app, then enter the code.";
-    if (el) {
-      el.hidden = false;
-      el.textContent = `${body.secret}\n${body.otpauth}`;
+    portalEnrollRawSecret = body.secret || "";
+    if (help) {
+      help.textContent = email
+        ? `Scan this QR code in your authenticator app for ${email}, then enter the 6-digit code below.`
+        : "Scan this QR code in your authenticator app, then enter the 6-digit code below.";
     }
+    if (qr && qrWrap) {
+      if (body.qrDataUrl) {
+        qr.src = body.qrDataUrl;
+        qrWrap.hidden = false;
+      } else {
+        qr.removeAttribute("src");
+        qrWrap.hidden = true;
+      }
+    }
+    if (secretEl) secretEl.textContent = formatTotpSecret(body.secret || "");
+    if (otpEl) otpEl.textContent = body.otpauth || "";
+    if (box) box.hidden = false;
   } catch (e) {
-    if (e.status !== 409) showErr(e.message);
+    portalEnrollLoadedFor = "";
+    if (e.status !== 409) setGateError(e.message || "Could not load authenticator setup.");
   }
 }
 
@@ -4373,34 +4664,74 @@ async function boot() {
 
 $("#gateBootstrap")?.addEventListener("submit", (ev) => {
   ev.preventDefault();
+  setGateError("");
   const token = $("#bootToken").value;
   $("#bootToken").value = "";
-  void api("/admin/bootstrap-login", { method: "POST", body: JSON.stringify({ token }) })
+  void api("/admin/bootstrap-login", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+    noReprompt: true,
+  })
     .then((session) => {
       applySession(session);
       void refresh();
     })
     .catch((e) => {
-      const msg = $("#gateErr");
-      if (msg) {
-        msg.hidden = false;
-        msg.textContent = bootstrapSignInMessage(e.reason);
-      }
+      setGateError(bootstrapSignInMessage(e.reason));
+    });
+});
+
+$("#mfaCopySecret")?.addEventListener("click", (ev) => {
+  void copyTextWithFeedback(ev.currentTarget, portalEnrollRawSecret, "Copy key");
+});
+
+$("#mfaLogout")?.addEventListener("click", () => {
+  void api("/admin/session/logout", { method: "POST", body: "{}", noReprompt: true })
+    .catch(() => {})
+    .finally(() => {
+      portalEnrollLoadedFor = "";
+      portalEnrollRawSecret = "";
+      const codeInput = $("#mfaCode");
+      if (codeInput) codeInput.value = "";
+      setGateError("");
+      history.replaceState(null, "", "/admin/");
+      void boot();
     });
 });
 
 $("#gateMfa")?.addEventListener("submit", (ev) => {
   ev.preventDefault();
+  setGateError("");
+  const codeInput = $("#mfaCode");
+  const code = codeInput ? codeInput.value.trim() : "";
   void api("/admin/session/mfa/confirm", {
     method: "POST",
-    body: JSON.stringify({ totp: $("#mfaCode").value }),
+    body: JSON.stringify({ totp: code }),
+    noReprompt: true,
   })
     .then((session) => {
+      portalEnrollLoadedFor = "";
+      portalEnrollRawSecret = "";
+      if (codeInput) codeInput.value = "";
       history.replaceState(null, "", "/admin/");
       applySession(session);
       void refresh();
     })
-    .catch((e) => showErr(e.message));
+    .catch((e) => {
+      const msg =
+        e.status === 429 || e.code === "totp locked"
+          ? "Too many failed attempts. Wait a few minutes and try again."
+          : e.status === 401 && e.code === "invalid totp"
+            ? "Invalid authenticator code. Check the 6-digit code and try again."
+            : e.status === 401
+              ? "Your sign-in session expired. Sign in with Google again."
+              : e.message || "Could not verify authenticator code.";
+      setGateError(msg);
+      if (codeInput) {
+        codeInput.value = "";
+        codeInput.focus();
+      }
+    });
 });
 
 if (location.hash.startsWith("#approvals")) activateTab("approvals");

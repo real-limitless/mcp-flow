@@ -299,8 +299,43 @@ describe("portal google login", () => {
 
     const enroll = await call("/admin/session/mfa/enroll", { method: "POST", body: "{}" }, pre);
     expect(enroll.status).toBe(200);
-    const enrollBody = (await enroll.json()) as { secret: string };
-    const code = totpCode(fromBase32(enrollBody.secret));
+    const enrollBody = (await enroll.json()) as { secret: string; otpauth: string; qrDataUrl: string };
+    expect(enrollBody.otpauth).toContain("otpauth://totp/");
+    expect(enrollBody.qrDataUrl.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    const enrollSvg = Buffer.from(
+      enrollBody.qrDataUrl.slice("data:image/svg+xml;base64,".length),
+      "base64",
+    ).toString("utf8");
+    expect(enrollSvg).toContain("<svg");
+
+    // Repeated enroll before confirmation preserves the pending secret so reloads do not invalidate a scanned QR
+    const enrollReload = await call("/admin/session/mfa/enroll", { method: "POST", body: "{}" }, pre);
+    expect(enrollReload.status).toBe(200);
+    const enrollReloadBody = (await enrollReload.json()) as { secret: string; qrDataUrl: string };
+    expect(enrollReloadBody.secret).toBe(enrollBody.secret);
+    expect(enrollReloadBody.qrDataUrl).toBe(enrollBody.qrDataUrl);
+
+    // Explicit rotation generates a fresh secret
+    const enrollRotated = await call(
+      "/admin/session/mfa/enroll",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rotate: true }) },
+      pre,
+    );
+    expect(enrollRotated.status).toBe(200);
+    const enrollRotatedBody = (await enrollRotated.json()) as { secret: string; qrDataUrl: string };
+    expect(enrollRotatedBody.secret).not.toBe(enrollBody.secret);
+    expect(enrollRotatedBody.qrDataUrl.startsWith("data:image/svg+xml;base64,")).toBe(true);
+
+    // Wrong TOTP returns 401 invalid totp without invalidating the pending secret
+    const wrongCode = await call(
+      "/admin/session/mfa/confirm",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ totp: "000000" }) },
+      pre,
+    );
+    expect(wrongCode.status).toBe(401);
+    expect(await wrongCode.json()).toEqual({ error: "invalid totp" });
+
+    const code = totpCode(fromBase32(enrollRotatedBody.secret));
     const confirmed = await call(
       "/admin/session/mfa/confirm",
       { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ totp: code }) },
@@ -311,6 +346,23 @@ describe("portal google login", () => {
     const session = (await confirmed.json()) as { state: string; workspace: { id: string } };
     expect(session.state).toBe("user");
     expect(session.workspace.id).toBe(otherBody.workspace.id);
+
+    // Operator MFA begin also returns an offline SVG qrDataUrl
+    const opBegin = await call(
+      "/v1/operators/mfa/begin",
+      { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+      userCookie,
+    );
+    expect(opBegin.status).toBe(200);
+    const opBeginBody = (await opBegin.json()) as { secret: string; otpauthUrl: string; qrDataUrl: string };
+    expect(opBeginBody.secret.length).toBeGreaterThan(10);
+    expect(opBeginBody.otpauthUrl).toContain("otpauth://totp/");
+    expect(opBeginBody.qrDataUrl.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    const opSvg = Buffer.from(
+      opBeginBody.qrDataUrl.slice("data:image/svg+xml;base64,".length),
+      "base64",
+    ).toString("utf8");
+    expect(opSvg).toContain("<svg");
 
     store.createBackend(otherBody.workspace.id, {
       slug: "onlyother",
